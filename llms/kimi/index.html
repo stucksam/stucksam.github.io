@@ -1,0 +1,734 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description"
+          content="A detailed guide to Kimi architectures, from k1.5 and MoonViT through K2, K2.5, Kimi Linear, Attention Residuals, and K3.">
+    <meta name="note:published" content="2026-12-29">
+    <meta name="note:title" content="Kimi: reasoning, visual perception, and memory across sequence and depth">
+    <title>Kimi architectures — stucksam</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:opsz,wght@9..40,400;9..40,500;9..40,600;9..40,700&family=Source+Serif+4:opsz,wght@8..60,500;8..60,600&display=swap"
+          rel="stylesheet">
+    <link rel="stylesheet" href="../../styles.css">
+    <link rel="stylesheet" href="../../attention/article.css">
+    <link rel="stylesheet" href="../deepseek/deepseek.css">
+    <link rel="stylesheet" href="kimi.css">
+</head>
+<body>
+<header class="site-header article-header">
+    <a class="wordmark" href="../../" aria-label="stucksam home"><span class="mark">∿</span> stucksam</a>
+    <a class="back-link" href="../">← Language models</a>
+</header>
+<main class="article kimi-article">
+    <article>
+        <header class="article-hero">
+            <p class="eyebrow"><span></span> Architecture · field guide</p>
+            <p class="article-kicker">How Kimi carries information through long inputs and deep networks.</p>
+            <h1>Kimi<br><em>architectures</em></h1>
+            <p class="article-dek">From reasoning reinforcement learning and native-resolution vision to sparse experts,
+                recurrent memory, and attention across model depth.</p>
+            <div class="article-meta">
+                <span>35 min read</span><span>Updated Dec 2026</span><span>Primary sources linked</span></div>
+        </header>
+        <div class="article-layout">
+            <aside class="toc" aria-label="Table of contents">
+                <p>ON THIS PAGE</p>
+                <a href="#lineage">1. The connecting ideas</a>
+                <a href="#k15">2. k1.5: learning to reason</a>
+                <a class="toc-sub" href="#rl-objective">The RL objective</a>
+                <a href="#vl">3. Moonlight and Kimi-VL</a>
+                <a class="toc-sub" href="#moonvit">MoonViT and spatial position</a>
+                <a href="#k2">4. K2: large sparse capacity</a>
+                <a class="toc-sub" href="#muonclip">MuonClip and QK-clip</a>
+                <a href="#thinking">5. K2 Thinking</a>
+                <a href="#k25">6. K2.5: visual agents</a>
+                <a class="toc-sub" href="#swarm">Agent Swarm</a>
+                <a href="#linear">7. Kimi Linear and KDA</a>
+                <a href="#attnres">8. Attention Residuals</a>
+                <a href="#k3">9. K3: combine the branches</a>
+                <a class="toc-sub" href="#latentmoe">Stable LatentMoE</a>
+                <a href="#systems">10. MoBA and Mooncake</a>
+                <a href="#compare">11. Technical comparison</a>
+                <a href="#sources">Primary sources</a>
+            </aside>
+            <div class="prose">
+                <p class="lead">Kimi’s development connects three questions. How can a model learn to work through a
+                    difficult problem? How can it retain useful information from a very long input? And how can that
+                    information survive through a deep network? The answers develop along separate research branches
+                    before coming together in K3.</p>
+                <div class="reading-links"><strong>Useful companion pages.</strong> This guide assumes the decoder and
+                    KV-cache basics explained in <a href="../../attention/#why">Attention mechanisms</a>. The <a
+                            href="../../attention/#mla">MLA section</a> covers latent cache compression. <a
+                            href="../../positional-encoding/#rope">Positional encoding</a> explains rotary position, and
+                    the <a href="../../linear-attention-residuals/">Kimi Linear and Attention Residuals explainer</a>
+                    develops the two later architecture papers in greater mathematical detail.
+                </div>
+
+                <h2 id="lineage">1. A model lineage with two important research branches</h2>
+                <p>The main sequence covered here is k1.5, Kimi-VL, K2, K2 Thinking, K2.5, and K3. These names do not
+                    all describe the same kind of change. k1.5 primarily documents a reasoning-training recipe. Kimi-VL
+                    introduces a compact vision-language system. K2 documents a large language backbone, and K2.5
+                    extends that family into visual agents. Kimi Linear and Attention Residuals are separate research
+                    efforts whose mechanisms become central to K3. Their position in the story is determined by what
+                    they introduce, rather than by treating every paper as the next checkpoint.</p>
+                <div class="roadmap" aria-label="Kimi architecture milestones">
+                    <div><b>JAN 2025</b><strong>k1.5</strong><span>reasoning RL and long trajectories</span></div>
+                    <div><b>APR 2025</b><strong>Kimi-VL</strong><span>MoonViT and sparse language decoder</span></div>
+                    <div><b>JUL–NOV 2025</b><strong>K2 and Thinking</strong><span>MLA, larger MoE, tool use</span></div>
+                    <div><b>FEB 2026</b><strong>K2.5</strong><span>joint vision and language, Agent Swarm</span></div>
+                    <div><b>JUL 2026</b><strong>K3</strong><span>KDA, AttnRes, LatentMoE, 1M context</span></div>
+                </div>
+                <p>The earliest Kimi products made long context a defining feature, but the papers in this guide do not
+                    provide a comprehensive reconstruction of the original 2023 backbone. The useful starting point is
+                    the published research. Throughout the article, total parameters mean the weights available in the
+                    model, while active parameters mean the subset used by one token. Neither measure alone tells us the
+                    cost of storing weights, reading cached history, or running an agent to completion.</p>
+
+                <h2 id="k15">2. Kimi k1.5: teach the model how to use a longer reasoning budget</h2>
+                <p>k1.5 starts from a pretrained multimodal language model, performs instruction tuning, warms up with
+                    verified long reasoning examples, then uses reinforcement learning. A reasoning trace is an ordinary
+                    sequence of generated tokens. Producing an intermediate calculation changes the context available to
+                    the next token, giving the model a place to test a plan, notice a contradiction, or revise an
+                    answer. The training problem is to make that additional computation productive. <a
+                            href="#s1">[1]</a></p>
+                <h3 id="rl-objective">2.1 Reward a useful completed solution</h3>
+                <p>Let <em>x</em> be the problem, <em>z</em> the generated reasoning, <em>y</em> the final answer, and
+                    <em>y*</em> the expected answer. The policy π is the model’s distribution over possible responses. A
+                    verifier assigns reward from the final outcome, for example whether a program passes tests. The
+                    basic objective is:</p>
+                <div class="equation compact-equation" aria-label="Expected outcome reward objective">max<sub>θ</sub>
+                    E<sub>(x,y*)∼D, (z,y)∼πθ</sub>[r(x,y,y*)]
+                </div>
+                <p>The expectation means that training averages over problems and sampled responses. A successful answer
+                    makes its sampled trajectory more likely under future model updates. That reward does not prove that
+                    every intermediate sentence was correct. It only says that the complete response satisfied the
+                    verifier. This makes task selection and verification quality important: a multiple-choice guess can
+                    receive the same outcome reward as a carefully derived answer.</p>
+                <p>k1.5 uses a regularised update relative to the policy at the current training iteration. In the
+                    paper’s notation this is an online policy mirror-descent approach. Its purpose is easier to see from
+                    the objective than from the name:</p>
+                <div class="equation compact-equation">max<sub>θ</sub> E<sub>x</sub>[E<sub>(z,y)∼πθ</sub>[r] − τ
+                    KL(π<sub>θ</sub>(·|x) || π<sub>old</sub>(·|x))]
+                </div>
+                <p>The first term rewards success. The KL term penalises a large change from the previous response
+                    distribution, and τ controls that penalty. This keeps one noisy set of sampled answers from
+                    radically changing the model. The <a href="../deepseek/#grpo-equation">DeepSeek GRPO explanation</a>
+                    gives another approach to the same practical problem of learning from sampled solutions, but k1.5’s
+                    policy update should not be labelled GRPO.</p>
+                <h3>2.2 Long context also means space to work</h3>
+                <p>The report scales RL trajectories toward 128K tokens. For a document model, a large context holds
+                    more source material. For a reasoning model, it can also hold more attempted steps and corrections.
+                    A useful thought sequence can therefore be longer even when the question is short. This explains why
+                    training context and reasoning-token budget are related but different quantities.</p>
+                <p>Very long sampled responses also create uneven workloads. One problem may finish quickly while
+                    another is still generating thousands of tokens. k1.5 uses partial rollouts: save an unfinished
+                    prefix and continue it in a later sampling round. The saved prefix contains actual earlier work, so
+                    resuming it avoids regenerating that work. Training must account for which policy generated a
+                    trajectory, particularly when it spans updates.</p>
+                <p>Length penalties and long-to-short transfer then address the other side of the trade-off. More tokens
+                    can improve exploration, but training should also teach a model to reach a correct answer with less
+                    unnecessary continuation. Long traces can supply examples for shorter-response models through
+                    fine-tuning and related transfer methods. The durable result is a way to allocate reasoning compute,
+                    rather than a newly disclosed attention layer. <a href="#s1">[1]</a></p>
+
+                <h2 id="vl">3. Moonlight and Kimi-VL: a small active decoder with detailed visual input</h2>
+                <p>Moonlight supplies the language backbone for Kimi-VL. It is a roughly 16B-parameter MoE model with
+                    about 3B active parameters, trained to investigate how Muon scales. Moonshot’s Muon recipe adds
+                    weight decay and adjusts update magnitude so matrices of different shapes receive suitably scaled
+                    updates. Those changes matter because a larger model has many matrices with very different
+                    dimensions. The optimiser must remain useful across them. <a href="#s2">[2]</a></p>
+                <h3 id="moonvit">3.1 MoonViT: retain image geometry before flattening it</h3>
+                <p>Kimi-VL combines a roughly 400M-parameter vision encoder, MoonViT, a small projection network, and
+                    the Moonlight decoder. Native resolution means the encoder can receive different patch-grid shapes
+                    for different images. A tall page can remain tall, and a screenshot with small text can receive more
+                    patches. Packing gathers variable-length image sequences efficiently into a batch, with attention
+                    boundaries that preserve each image’s independence. <a href="#s3">[3]</a></p>
+                <figure class="author-figure">
+                    <a href="https://arxiv.org/html/2504.07491v3/main-small.png" target="_blank" rel="noopener"><img
+                            src="https://arxiv.org/html/2504.07491v3/main-small.png"
+                            alt="Kimi-VL author architecture diagram showing MoonViT, spatial token merging, an MLP projector, and the MoE language decoder"
+                            loading="lazy" decoding="async"></a>
+                    <figcaption>Moonshot AI, Kimi-VL report, Figure 3. Follow an image through MoonViT and the projector
+                        into the language decoder. The Thinking version adds a training stage to this same structure. <a
+                                href="https://arxiv.org/abs/2504.07491">Original paper</a>. Select the figure to open it
+                        at full size.
+                    </figcaption>
+                </figure>
+                <p>MoonViT begins from SigLIP-SO-400M. It retains interpolated absolute position embeddings and adds 2D
+                    RoPE over height and width. The two mechanisms play complementary roles: the pretrained position
+                    table preserves useful initial spatial structure, while 2D rotations make patch-to-patch
+                    relationships depend on their grid offsets at new resolutions. Flattening the grid changes the
+                    storage layout, but it does not erase the coordinates supplied to attention.</p>
+                <div class="equation compact-equation">q′<sub>h,w</sub> = [R(h)q<sup>height</sup>, R(w)q<sup>width</sup>]<br>k′<sub>h,w</sub>
+                    = [R(h)k<sup>height</sup>, R(w)k<sup>width</sup>]<br><small>Conceptual split-axis notation. h and w
+                        identify patch-grid locations.</small></div>
+                <p>The <a href="../../positional-encoding/#mrope">M-RoPE guide</a> explains the general split-axis
+                    rotation idea. In Kimi-VL this passage concerns the <em>vision encoder’s</em> spatial RoPE. It
+                    should not be taken as a claim that its language decoder uses Qwen’s time-height-width M-RoPE
+                    configuration. The location of the positional operation is part of the architecture.</p>
+                <h3>3.2 Merge patches before paying language-model attention costs</h3>
+                <p>Passing every vision feature into a decoder is expensive. Kimi-VL groups each 2×2 patch region into
+                    one vector, moving spatial information into channels. A two-layer MLP, a small feed-forward
+                    projection network, then maps that vector to the decoder’s embedding width.</p>
+                <div class="equation compact-equation">H<sub>vision</sub> ∈
+                    ℝ<sup>H×W×C</sup><br>Merge<sub>2×2</sub>(H<sub>vision</sub>) ∈ ℝ<sup>(H/2)×(W/2)×4C</sup><br>v<sub>LLM</sub>
+                    = W<sub>2</sub> φ(W<sub>1</sub>v<sub>merged</sub>)
+                </div>
+                <p>For example, a 32×32 patch grid becomes 16×16 visual tokens before the language decoder, a fourfold
+                    reduction. Channel concatenation first preserves the four neighbours in one wider representation.
+                    The learned projector then decides what to retain at language-model width. It is a learned
+                    information bottleneck, so reducing token count can still discard detail.</p>
+                <p>The decoder has 16B total language parameters and 2.8B active language parameters. The latter number
+                    excludes the separate vision work. Long-context activation extends the joint model to 128K, and
+                    long-reasoning SFT followed by RL produces the Thinking versions. Thinking-2506 improves both
+                    reasoning and perception, including a higher supported image budget. This is a progression in
+                    training and supported inputs on the VL branch, rather than a replacement of its
+                    encoder-projector-decoder structure. <a href="#s3">[3]</a></p>
+
+                <h2 id="k2">4. Kimi K2: expand the expert pool while controlling each token’s work</h2>
+                <p>K2 is a 61-layer MLA/MoE Transformer with approximately 1.04T total and 32B active parameters. Its
+                    7,168-wide residual stream is the representation carried through the network. One initial layer uses
+                    a dense feed-forward network. Subsequent MoE layers select eight of 384 routed experts, alongside
+                    one shared expert. Routed experts specialise through the traffic assigned by a learned router. The
+                    shared expert processes all tokens. <a href="#s4">[4]</a></p>
+                <h3>4.1 Why more total parameters can coexist with less active compute</h3>
+                <p>The useful comparison with DeepSeek-V3 is structural. K2 increases the routed expert pool from 256 to
+                    384, retains eight selected experts, reduces the number of dense layers from three to one, and uses
+                    64 attention heads rather than 128. Expert grouping is removed. The larger pool expands available
+                    capacity without requiring each token to execute every expert.</p>
+                <div class="equation compact-equation">S<sub>t</sub> = TopK<sub>8</sub>(router(x<sub>t</sub>))<br>y<sub>t</sub>
+                    = E<sub>shared</sub>(x<sub>t</sub>) + Σ<sub>i∈S<sub>t</sub></sub>
+                    g<sub>t,i</sub>E<sub>i</sub>(x<sub>t</sub>)<br><small>Schematic MoE output. g is the router-derived
+                        mixture weight for a selected expert.</small></div>
+                <p>The expert sparsity ratio is 384/8 = 48. That ratio describes routed expert selection, not a 48-fold
+                    reduction in total model cost. Attention, shared experts, embeddings, communication, and moving
+                    weights still have costs. Likewise, keeping only a few experts active does not make the unused
+                    weights disappear from serving memory. The <a href="../deepseek/#moe-routing">DeepSeek routing
+                        chapter</a> provides the underlying routing and load-balancing explanation.</p>
+                <h3>4.2 MLA reduces stored state, while fewer heads reduce long-context arithmetic</h3>
+                <p>K2 uses <a href="../../attention/#mla">Multi-head Latent Attention</a>. It stores a compact latent
+                    representation of each token’s key/value information rather than all expanded per-head KVs. That
+                    helps the memory-bandwidth cost of repeatedly reading history during generation. K2’s reduction in
+                    attention heads addresses a separate expense: the arithmetic needed to compare and combine those
+                    cached entries. A compressed cache does not make a global read free.</p>
+                <p>This matters for agents because their history keeps growing. A short answer may need few decoding
+                    steps, but an agent revisits a long prompt while emitting code, making tool calls, and incorporating
+                    results. The original K2 release supports 128K context, and later K2 releases extend it to 256K. The
+                    context figure should therefore be read with the checkpoint name, not assigned to all K2 variants
+                    indiscriminately. <a href="#s4">[4]</a> <a href="#s5">[5]</a></p>
+                <h3 id="muonclip">4.3 MuonClip: keep attention scores under control during training</h3>
+                <p>Muon transforms matrix updates using approximate orthogonalisation, helping useful update directions
+                    avoid being dominated by a few large singular directions. In K2, however, some heads developed
+                    excessively large attention logits. A logit is the score before softmax. Very large scores can make
+                    attention nearly one-hot and destabilise training.</p>
+                <p>QK-clip monitors the maximum score of each head in the training batch. When a head exceeds a
+                    threshold, it rescales that head’s relevant query and key projection weights after the optimiser
+                    update. The following is the basic rescaling idea, before the paper’s MLA-specific
+                    decomposition:</p>
+                <div class="equation compact-equation">s<sub>h</sub> = max<sub>i,j</sub>(q<sub>i</sub><sup>h</sup> ·
+                    k<sub>j</sub><sup>h</sup> / √d)<br>γ<sub>h</sub> = min(1, τ /
+                    s<sub>h</sub>)<br>W<sub>Q</sub><sup>h</sup> ← √γ<sub>h</sub> W<sub>Q</sub><sup>h</sup>, &nbsp;
+                    W<sub>K</sub><sup>h</sup> ← √γ<sub>h</sub> W<sub>K</sub><sup>h</sup></div>
+                <p>The product of those two scales is γ, which reduces the score magnitude. Heads below the threshold
+                    stay unchanged. For MLA, the actual intervention respects shared and unshared projection components,
+                    including its positional branch. This is why the schematic formula is useful for understanding the
+                    goal but should not be pasted directly into an MLA training implementation. MuonClip combines the
+                    optimiser with this stability mechanism. <a href="#s4">[4]</a></p>
+                <h3>4.4 Train tool use with an environment, not just a conversation format</h3>
+                <p>K2’s post-training synthesises tools, tasks, and multi-turn trajectories, filters them for quality,
+                    and trains against both simulated and real execution environments. Verifiable tasks can use tests or
+                    exact outcomes. Open-ended tasks need a rubric or learned critic. The decoder itself emits a
+                    tool-call representation. The surrounding application runs the tool and inserts its result into
+                    context.</p>
+                <p>Consider a repository-editing task. A plausible explanation of a patch is not enough. The agent may
+                    need to inspect files, apply a change, run tests, and respond to a failure. These observations alter
+                    the next action. Training complete interaction trajectories therefore teaches a different behaviour
+                    from learning to produce a polished standalone answer. This is the connection from K2’s backbone to
+                    its agentic role.</p>
+
+                <h2 id="thinking">5. K2 Thinking: longer reasoning and tool use on the K2 backbone</h2>
+                <p>K2 Thinking retains the 1T/32B MLA/MoE structure with 61 layers, 384 routed experts, eight selected
+                    experts, and one shared expert. Its changes concern the learned reasoning/tool loop and deployment
+                    precision. The official card documents 256K context and post-training quantization-aware training
+                    for native INT4 weights. <a href="#s5">[5]</a></p>
+                <p>Quantization-aware training exposes the model to the rounding effects of low-precision weights while
+                    it learns, allowing it to adjust around those errors. Four-bit weights can substantially reduce
+                    weight storage and transfer compared with 16-bit weights. Actual speed depends on the serving
+                    kernels, batch size, and other memory traffic. An INT4 weight format does not imply that every
+                    activation, accumulator, or KV-cache entry is also four bits.</p>
+                <p>The interaction pattern alternates reasoning, tool calls, external results, and further reasoning.
+                    The release reports runs with hundreds of sequential calls. That is a capability of the trained
+                    policy plus its execution environment, not hundreds of tools wired into a new Transformer layer. It
+                    also creates the need for the cheaper long-history processing explored in Kimi Linear.</p>
+
+                <h2 id="k25">6. K2.5: bring vision into the large language backbone</h2>
+                <p>K2.5 combines MoonViT-3D, an MLP projector, and the K2 MoE language backbone. Its central training
+                    choice is continued joint exposure to vision and text, rather than adding a short vision-only stage
+                    at the end. The report describes roughly 15T additional mixed tokens, followed by long-context
+                    training and joint reinforcement learning. The supported context reaches 262,144 tokens. <a
+                            href="#s6">[6]</a></p>
+                <h3>6.1 MoonViT-3D: share image features with video, then compress time</h3>
+                <p>The encoder packs image patches at variable resolution. For video, it groups up to four consecutive
+                    frames and lets their patches interact in the shared visual encoder. It then averages corresponding
+                    temporal patch features before projection into language tokens. Image and video processing share
+                    weights, so features learned from still images can also help identify objects and text across
+                    frames.</p>
+                <div class="equation compact-equation">v̄<sub>h,w</sub> = ¼ Σ<sub>f=1</sub><sup>4</sup>
+                    v<sub>f,h,w</sub><br>visual tokens = Projector(temporal pooled features)<br><small>Four-frame
+                        example. Spatial position is retained while the temporal token count is reduced.</small></div>
+                <p>This can represent four times as many frames for the same temporal token allocation. It also
+                    introduces a trade-off: averaging can hide a brief event or blur the distinction between two nearby
+                    frames. Temporal attention before pooling helps the features encode motion, but the final token
+                    budget still limits how much detail reaches the LLM. More video duration and more video precision
+                    are different goals.</p>
+                <h3>6.2 Zero-vision SFT depends on an already aligned multimodal model</h3>
+                <p>Zero-vision SFT means that one supervised post-training stage uses text-only demonstrations. It does
+                    not mean the model learned vision from text alone. Joint pretraining has already connected visual
+                    representations to the language model. Text demonstrations can then teach behaviours such as using
+                    Python to crop, count, measure, or inspect an input. Subsequent vision RL rewards outcomes that
+                    actually require visual evidence.</p>
+                <p>This distinction helps explain the result without making it mysterious. A model that already
+                    understands pixels and code can transfer a tool-use strategy across modalities. The reported success
+                    is specific to the trained multimodal foundation and the demonstrated data recipe. It does not
+                    establish that visual supervision is unnecessary in every VLM.</p>
+                <h3 id="swarm">6.3 Agent Swarm: learn when parallel work reduces completion time</h3>
+                <p>K2.5’s Agent Swarm has an orchestrator that creates subtasks, launches subagents, and combines
+                    results. During Parallel Agent Reinforcement Learning, the orchestrator trains while the subagent
+                    policies are frozen. Holding the workers fixed makes it easier to attribute changes in task success
+                    to coordination decisions.</p>
+                <figure class="author-figure">
+                    <a href="https://arxiv.org/html/2602.02276v2/figures/multi-agent-rl-system.png" target="_blank"
+                       rel="noopener"><img src="https://arxiv.org/html/2602.02276v2/figures/multi-agent-rl-system.png"
+                                           alt="Moonshot author diagram of Agent Swarm with a trainable orchestrator assigning parallel tasks to frozen subagents"
+                                           loading="lazy" decoding="async"></a>
+                    <figcaption>Moonshot AI, K2.5 report, Figure 3. The trained coordinator interacts with fixed
+                        subagents and learns from the resulting task outcome. <a
+                                href="https://arxiv.org/abs/2602.02276">Original paper</a>.
+                    </figcaption>
+                </figure>
+                <div class="equation compact-equation">CriticalSteps = Σ<sub>t</sub>(S<sub>main</sub><sup>(t)</sup> +
+                    max<sub>i</sub> S<sub>sub,i</sub><sup>(t)</sup>)
+                </div>
+                <p>In a parallel stage, completion time is controlled by the slowest worker, not the sum of all worker
+                    steps. If three independent investigations take 10, 12, and 40 steps, that stage still takes about
+                    40 steps. Splitting the 40-step task can be useful. Launching more copies of the ten-step task may
+                    do little to shorten the critical path.</p>
+                <p>PARL uses task outcome plus auxiliary signals for trying parallelism and finishing assigned subtasks.
+                    Those incentives help the model discover useful decomposition while discouraging empty worker
+                    creation. This mechanism belongs to agent training and orchestration. It does not change the MoE
+                    router: subagents are model executions, whereas experts are feed-forward networks inside one model
+                    execution. <a href="#s6">[6]</a></p>
+
+                <h2 id="linear">7. Kimi Linear: compress most of the history into an updateable state</h2>
+                <p>Kimi Linear is a separate 48B-total/3B-active research model. It combines three Kimi Delta Attention
+                    layers with one MLA layer, repeated through the network. KDA updates a fixed-size matrix memory. MLA
+                    supplies periodic direct retrieval from earlier token entries. This is the same broad hybrid
+                    motivation as <a href="../qwen/#next">Qwen3-Next</a>, but KDA changes the recurrent write and decay
+                    rule. <a href="#s7">[7]</a></p>
+                <figure class="author-figure">
+                    <a href="https://raw.githubusercontent.com/MoonshotAI/Kimi-Linear/master/figures/arch.png"
+                       target="_blank" rel="noopener"><img
+                            src="https://raw.githubusercontent.com/MoonshotAI/Kimi-Linear/master/figures/arch.png"
+                            alt="Author diagram of Kimi Linear showing three Kimi Delta Attention layers interleaved with one MLA layer and MoE feed-forward blocks"
+                            loading="lazy" decoding="async"></a>
+                    <figcaption>Moonshot AI’s Kimi Linear architecture diagram. Track the alternating token mixers
+                        separately from the MoE feed-forward layers that follow them. <a
+                                href="https://github.com/MoonshotAI/Kimi-Linear">Author repository</a>.
+                    </figcaption>
+                </figure>
+                <h3>7.1 Read the old association, then write its correction</h3>
+                <p>With state S ∈ ℝ<sup>d<sub>k</sub>×d<sub>v</sub></sup>, a key identifies an association and a value
+                    supplies its content. Purely additive linear attention writes another key-value outer product every
+                    time. The delta rule instead checks what the state already associates with the key, computes an
+                    error, and writes a correction. KDA also gives each key dimension its own retention gate.</p>
+                <div class="equation compact-equation">S̃<sub>t−1</sub> =
+                    Diag(α<sub>t</sub>)S<sub>t−1</sub><br>e<sub>t</sub> = v<sub>t</sub> −
+                    S̃<sub>t−1</sub><sup>T</sup>k<sub>t</sub><br>S<sub>t</sub> = S̃<sub>t−1</sub> +
+                    β<sub>t</sub>k<sub>t</sub>e<sub>t</sub><sup>T</sup><br>o<sub>t</sub> =
+                    S<sub>t</sub><sup>T</sup>q<sub>t</sub></div>
+                <p>α is a vector, which is the crucial change from using one scalar decay for the whole head. A token
+                    can quickly weaken some stored directions while preserving others. β controls how strongly to
+                    correct the association. For example, a later declaration that changes a variable’s meaning should
+                    update that association without indiscriminately erasing unrelated state.</p>
+                <p>The state has a fixed number of entries, so its storage does not grow with prompt length. However,
+                    many associations must share those entries. This finite capacity is why the architecture retains
+                    MLA: it can directly revisit a particular earlier passage that the recurrent state may have
+                    compressed imperfectly. The <a href="../../linear-attention-residuals/#kda">dedicated KDA
+                        explanation</a> derives this recurrence and its relation to online error correction.</p>
+                <h3>7.2 Recurrent semantics with parallel training kernels</h3>
+                <p>A recurrence describes dependencies, but a training implementation need not perform one tiny GPU
+                    operation per token. Kimi Linear groups tokens into chunks, expresses within-chunk interactions as
+                    matrix operations, and carries a state between chunks. Its diagonal decay and low-rank correction
+                    make that transformation efficient. The mathematical state update and the hardware execution
+                    schedule are two views of the same computation.</p>
+                <p>The MLA layers in the hybrid use NoPE, without explicit rotary position on that attention path.
+                    Sequence order remains available through causal masking, recurrent state evolution, and short
+                    convolutions. The <a href="../../positional-encoding/#nope">NoPE section</a> explains why removing a
+                    positional embedding is different from removing all order information. This design choice should not
+                    be retroactively assigned to K2’s ordinary MLA backbone.</p>
+                <p>The paper reports up to 75% lower KV-cache use and roughly sixfold decoding speed at a million-token
+                    context in its evaluated setup. Those are comparisons for the hybrid and its kernels under specified
+                    workloads. They do not imply a fixed speed multiplier for any device, batch size, or prompt. <a
+                            href="#s7">[7]</a></p>
+
+                <h2 id="attnres">8. Attention Residuals: choose which earlier layers to read</h2>
+                <p>Attention over sequence asks which earlier <em>tokens</em> matter. Attention Residuals asks which
+                    earlier <em>layer representations</em> matter at the current token position. A standard residual
+                    stream accumulates updates with fixed addition. As depth increases, a useful early feature is mixed
+                    with more and more other contributions. AttnRes gives each sublayer a learned, input-dependent read
+                    over earlier representations. <a href="#s8">[8]</a></p>
+                <div class="equation compact-equation">a<sub>l,j</sub> = softmax<sub>j</sub>(w<sub>l</sub><sup>T</sup>
+                    RMSNorm(h<sub>j</sub>))<br>x<sub>l</sub> = Σ<sub>j&lt;l</sub> a<sub>l,j</sub>h<sub>j</sub>, &nbsp; y<sub>l</sub>
+                    = F<sub>l</sub>(x<sub>l</sub>)<br><small>A schematic per-token depth read. w is a learned query
+                        associated with the reading sublayer.</small></div>
+                <p>The query can be fixed learned parameters while the read remains input-dependent, because the keys
+                    come from the current token’s evolving representations. Softmax produces a controlled mixture across
+                    sources. The value being retrieved is an earlier representation of this token, rather than a new
+                    document passage. That makes AttnRes complementary to either MLA or KDA.</p>
+                <figure class="author-figure">
+                    <a href="https://raw.githubusercontent.com/MoonshotAI/Attention-Residuals/master/assets/overview.png"
+                       target="_blank" rel="noopener"><img
+                            src="https://raw.githubusercontent.com/MoonshotAI/Attention-Residuals/master/assets/overview.png"
+                            alt="Moonshot author comparison of standard residual addition, full attention over layer outputs, and block attention residuals"
+                            loading="lazy" decoding="async"></a>
+                    <figcaption>The authors’ comparison of ordinary residual accumulation, Full AttnRes, and Block
+                        AttnRes. The horizontal selection is across network depth. <a
+                                href="https://github.com/MoonshotAI/Attention-Residuals">Author repository</a>.
+                    </figcaption>
+                </figure>
+                <p>Keeping every earlier sublayer output available would increase memory and communication. Block
+                    AttnRes accumulates outputs within groups and exposes block summaries for the learned read. It
+                    trades some depth-selection granularity for a much smaller source list. The <a
+                            href="../../linear-attention-residuals/#block">Block AttnRes section</a> explains this
+                    execution pattern in detail. K3 uses the practical block version, making these research branches
+                    part of one large model.</p>
+
+                <h2 id="k3">9. K3: combine sequence memory, depth selection, and larger sparse capacity</h2>
+                <p>K3 is a natively multimodal model with about 2.8T total and 104B active parameters. Its 93
+                    token-mixing layers comprise 69 KDA layers and 24 Gated MLA layers. Three KDA layers followed by one
+                    MLA layer form the repeating pattern, with an additional final MLA layer. This brings the hybrid
+                    memory idea into a much larger model, alongside Block AttnRes and a revised MoE implementation. <a
+                            href="#s9">[9]</a></p>
+                <div class="reading-links"><strong>Read the authors’ full diagram alongside this section.</strong> <a
+                        href="https://arxiv.org/html/2607.24653v2#S2.F2">K3 Figure 2</a> connects native vision, the
+                    KDA/MLA stack, Attention Residuals, and Stable LatentMoE. Start with the token-mixing path, then
+                    follow the narrower routed-expert path and the depth-read connections. The original is an
+                    interactive document figure with vector text, so it remains linked at full resolution.
+                </div>
+                <h3>9.1 Three memory operations occur at different levels</h3>
+                <p>For one token, a KDA layer updates a compressed memory of the preceding sequence. A Gated MLA layer
+                    can directly retrieve earlier token information from a latent KV cache. Block AttnRes determines
+                    which earlier depth representations to supply to the next sublayer. These mechanisms all help
+                    information survive, but their source sets are different. Understanding that distinction is more
+                    useful than describing the entire model as simply having “better attention.”</p>
+                <div class="compare-wrap">
+                    <table>
+                        <thead>
+                        <tr>
+                            <th>Operation</th>
+                            <th>Source being read</th>
+                            <th>Main constraint</th>
+                        </tr>
+                        </thead>
+                        <tbody>
+                        <tr>
+                            <td>KDA</td>
+                            <td>fixed-size state summarising previous tokens</td>
+                            <td>many associations share finite memory</td>
+                        </tr>
+                        <tr>
+                            <td>Gated MLA</td>
+                            <td>cached latent entries for earlier tokens</td>
+                            <td>cache storage and global read cost</td>
+                        </tr>
+                        <tr>
+                            <td>Block AttnRes</td>
+                            <td>earlier block representations at the same token</td>
+                            <td>number of retained depth sources</td>
+                        </tr>
+                        </tbody>
+                    </table>
+                </div>
+                <h3>9.2 Change KDA’s decay range so the fast implementation remains numerically safe</h3>
+                <p>K3 retains the corrective KDA recurrence from <a href="#linear">Section 7</a>, but changes how its
+                    decay is parameterised. The log decay is bounded below at −5. A simplified statement of the mapping
+                    is:</p>
+                <div class="equation compact-equation">g<sub>t</sub><sup>h</sup> = −5
+                    σ(exp(A<sub>h</sub>)z<sub>t</sub><sup>h</sup>)<br>α<sub>t</sub><sup>h</sup> = exp(g<sub>t</sub><sup>h</sup>),
+                    &nbsp; g<sub>t</sub><sup>h</sup> ∈ (−5, 0)
+                </div>
+                <p>z is an input-derived gate signal and A is learned. The sigmoid keeps the mapped value in a known
+                    range. This matters when a chunkwise kernel multiplies many retention factors or divides by
+                    cumulative factors to turn recurrent updates into matrix operations. An extremely small cumulative
+                    factor can make reciprocal rescaling overflow.</p>
+                <p>Over a 16-token tile, the bounded mapping keeps cumulative log decay between −80 and zero. The
+                    authors use that property to make dense Tensor Core calculations practical in BF16. This is an
+                    architecture-and-kernel choice: the network still forgets selectively, but within a range that
+                    supports the desired implementation. It is not merely a new label for better long-term recall.</p>
+                <p>K3 also changes the output gate from a low-rank construction to a full-rank projection. A learned
+                    sigmoid gate modulates each output channel before the final projection. That allows the current
+                    token to control how much of the recurrent read enters the residual computation. <a
+                            href="#s9">[9]</a></p>
+                <h3>9.3 Gated MLA uses content retrieval without rotary position on this path</h3>
+                <p>K3’s global MLA layers use NoPE. Their output is controlled by a channelwise gate:</p>
+                <div class="equation compact-equation">y<sub>t</sub> = W<sub>O</sub>[σ(W<sub>G</sub>x<sub>t</sub>) ⊙
+                    MLA(x)<sub>t</sub>]
+                </div>
+                <p>The attention read remains sensitive to content, while KDA provides order-sensitive processing
+                    elsewhere in the stack. Causal masking still prevents access to future tokens. The gate can reduce
+                    an unhelpful global read before it is mixed into the output. As discussed in the <a
+                            href="../../positional-encoding/#nope">NoPE guide</a>, the absence of RoPE in one attention
+                    path does not make the entire network invariant to word order.</p>
+                <p>The context curriculum still matters. K3 progresses from 8K to 64K during pretraining and then from
+                    256K to one million during cooldown. Removing rotary scaling requirements does not teach
+                    long-document retrieval by itself. Training must expose the recurrent state, global attention, and
+                    policy to the lengths and tasks they will encounter.</p>
+                <h3>9.4 Block AttnRes preserves useful features across the 93-layer stack</h3>
+                <p>K3 uses depth blocks spanning 12 layers, with a shorter final block. Eight groups cover the 93
+                    layers, and the embedding is an additional source. Reads combine the completed summaries with the
+                    current group’s partial accumulation as applicable. These depth groups are separate from the groups
+                    of three KDA layers and one MLA layer used to describe token mixing.</p>
+                <p>The layer query scores RMS-normalised source representations, but the weighted values are the
+                    original representations. Normalising keys prevents a source from winning solely because its vector
+                    has become large. Keeping the original values retains the content and magnitude that the next
+                    computation may need. AttnRes therefore controls aggregation across depth without forcing every
+                    source vector to have the same value scale.</p>
+                <h3 id="latentmoe">9.5 Stable LatentMoE: run routed experts in a narrower space</h3>
+                <p>K3 has 896 routed experts and selects 16 per token, together with two shared experts. The routed
+                    branch operates at latent width 3,584, half the 7,168-wide residual stream. A down-projection
+                    creates that narrower representation, selected experts transform it, and an up-projection returns
+                    the aggregate to model width. The shared experts stay at the full width.</p>
+                <div class="equation compact-equation">z = W<sub>down</sub>x<br>u = Σ<sub>i∈TopK<sub>16</sub></sub>
+                    p<sub>i</sub>E<sub>i</sub>(z)<br>y = E<sub>shared,1</sub>(x) + E<sub>shared,2</sub>(x) +
+                    W<sub>up</sub> RMSNorm(u)
+                </div>
+                <p>The important placement is RMSNorm <em>after</em> the routed expert aggregation and <em>before</em>
+                    the up-projection. The routed mixture can vary in scale as expert choices and activations change.
+                    Normalising that aggregate makes the branch easier to combine with the full-width shared outputs.
+                    Narrower dispatched representations also reduce the amount of token data moved among expert devices.
+                </p>
+                <p>A narrower expert space is a deliberate capacity trade-off. Individual routed experts see a projected
+                    view of the token rather than the full residual vector. More experts and full-width shared
+                    processing supply other sources of capacity. The claim is therefore about the combined architecture,
+                    rather than a universal guarantee that compressing any MoE layer improves it.</p>
+                <h3>9.6 SiTU-GLU limits the multiplicative activations inside each expert</h3>
+                <p>A gated feed-forward network multiplies two learned activation branches. If both develop outliers,
+                    the product can be much larger still. K3 uses SiTU-GLU, which smoothly limits both factors. For
+                    projected values a and b:</p>
+                <div class="equation compact-equation">a = W<sub>gate</sub>z, &nbsp; b = W<sub>value</sub>z<br>SiTU-GLU(z)
+                    = [4 tanh(a/4) ⊙ σ(a)] ⊙ [25 tanh(b/25)]
+                </div>
+                <p>Near zero, tanh is approximately linear, so the operation resembles the usual SwiGLU response. At
+                    large magnitudes, the two factors saturate smoothly. The product is bounded in magnitude by 100
+                    before the expert’s final projection. That last qualification matters: arbitrary output weights can
+                    still amplify a bounded internal activation.</p>
+                <h3>9.7 Quantile Balancing estimates how much routing bias an expert needs</h3>
+                <p>In a large sparse model, a few popular experts can become overloaded while many others receive too
+                    little training. K3 selects experts using raw affinity scores plus a per-expert bias. The actual
+                    mixture weights use the raw selected scores, so a correction intended to distribute traffic does not
+                    directly inflate that expert’s contribution to the output.</p>
+                <div class="equation compact-equation">s<sub>t,i</sub> =
+                    σ(router(x<sub>t</sub>)<sub>i</sub>)<br>S<sub>t</sub> = TopK<sub>k</sub>(s<sub>t,: </sub> +
+                    b)<br>p<sub>t,i</sub> = s<sub>t,i</sub> / Σ<sub>j∈S<sub>t</sub></sub> s<sub>t,j</sub></div>
+                <p>With m tokens, n experts, and k selections per token, the balanced target is mk/n assignments per
+                    expert. Quantile Balancing estimates where each expert’s score lies relative to each token’s
+                    selection boundary. It chooses a bias from a quantile of those margins, then centres the expert
+                    biases. The next batch uses the update.</p>
+                <p>For instance, if an expert consistently misses selection by a small margin, a modest positive bias
+                    can bring its traffic closer to target. Using the distribution of margins gives a more direct
+                    estimate than repeatedly nudging every underloaded expert by the same fixed amount. Distributed
+                    histograms approximate those distributions without gathering every token score centrally. The
+                    trained biases are frozen for inference. <a href="#s9">[9]</a></p>
+                <h3>9.8 MoonViT-V2: a new vision encoder, with image and video processing shared</h3>
+                <p>K3’s MoonViT-V2 has 27 layers and about 401M parameters. It is trained from scratch through
+                    next-token prediction, whereas the earlier MoonViT family began from a contrastively pretrained
+                    SigLIP encoder. Its blocks use RMSNorm and bias-free projections. Image and video inputs share the
+                    encoder weights.</p>
+                <p>Spatial and temporal attention are factorised: patches communicate within frames and across time
+                    through separate operations. This reduces the need to treat the entire space-time volume as one
+                    unrestricted attention matrix. Temporal pooling compresses video features. A 2×2 spatial shuffle
+                    before the projector reduces visual tokens by four, following the same broad token-budget principle
+                    introduced in Kimi-VL.</p>
+                <p>The architectural task remains to send the decoder enough detail for the question. A long video
+                    summary tolerates more temporal compression than finding the exact frame where an error message
+                    flashed. A large supported image resolution also does not imply every input should use the maximum
+                    budget. Vision encoding, language-context occupancy, and attention-cache cost all have to fit the
+                    workload.</p>
+                <h3>9.9 Per-head optimisation and post-training complete the model</h3>
+                <p>K3’s Per-Head Muon applies the matrix update transformation separately to the attention heads’ Q/K/V
+                    momentum blocks. A full fused matrix can contain heads at very different scales. Treating heads
+                    separately changes how the optimiser distributes update directions among them, complementing the
+                    activation controls and routing stabilisation elsewhere in the architecture.</p>
+                <p>Post-training includes domain specialists crossed with different reasoning-effort levels, followed by
+                    on-policy distillation into a combined model. In on-policy distillation, the student generates
+                    trajectories and learns from teacher feedback on those trajectories. This teaches one served model
+                    to approximate specialised policies without running all teachers for every request. Low, high, and
+                    maximum reasoning settings are learned behaviour and budget choices, distinct from the number of
+                    experts selected by a token.</p>
+                <p>Quantization-aware training starts from SFT with MXFP4 weights and MXFP8 activations. Long agent
+                    rollouts preserve unfinished trajectories and resumable sandbox state. That follows the same concern
+                    already visible in k1.5: long reasoning is useful only if the training and serving system can carry
+                    it out efficiently. <a href="#s9">[9]</a></p>
+
+                <h2 id="systems">10. MoBA and Mooncake: context selection and serving infrastructure</h2>
+                <h3>10.1 MoBA routes a query to useful context blocks</h3>
+                <p>MoBA, Mixture of Block Attention, divides history into contiguous blocks. A block summary provides a
+                    cheap routing key. The current query selects a few historical blocks, and attention reads the
+                    original token keys and values inside them. Its own block remains available under a causal mask.
+                    This applies the selection idea of MoE to context access rather than feed-forward parameters. <a
+                            href="#s10">[10]</a></p>
+                <div class="equation compact-equation">k̄<sub>b</sub> = mean<sub>j∈block b</sub>(k<sub>j</sub>)<br>B(q)
+                    = TopK<sub>k</sub>(q · k̄<sub>b</sub>)<br>o = softmax(qK<sub>selected</sub><sup>T</sup> / √d)V<sub>selected</sub>
+                </div>
+                <p>The model trades a global token-by-token comparison for a smaller routing operation plus exact
+                    attention within selected blocks. The <a href="../../attention/#sparse">sparse-attention
+                        introduction</a> explains this general trade-off. <a href="../../attention/#qsa">QSA</a> also
+                    compresses its search index while preserving token-level core reads, so it is a useful comparison.
+                    Similar selection units do not make the implementations or training losses identical.</p>
+                <p>The MoBA paper reports use in Kimi’s long-context service. It does not establish that every released
+                    Kimi checkpoint uses MoBA. In particular, K2’s report specifies MLA and K3’s specifies KDA plus
+                    Gated MLA. Those checkpoint descriptions remain the source of truth for their layer stacks.</p>
+                <h3>10.2 Mooncake moves cached state between the right machines</h3>
+                <p>Mooncake is Kimi’s serving infrastructure. Prompt prefill processes many input tokens at once and
+                    constructs cached attention state. Decode generates one token at a time and repeatedly reads that
+                    state. These phases have different hardware demands. Mooncake separates their compute clusters and
+                    manages KV-cache reuse and transfer across GPU memory, host DRAM, and SSD resources. <a href="#s11">[11]</a>
+                </p>
+                <div class="flow-diagram"><span>prompt<br><small>prefill cluster</small></span><i>→</i><span
+                        class="yellow-node">KV state<br><small>distributed cache</small></span><i>→</i><span
+                        class="blue-node">next tokens<br><small>decode cluster</small></span></div>
+                <p>If several requests share a long prefix, reusing its cached state can avoid repeating expensive
+                    prompt work. But transfers and scheduling are not free. A cache-aware scheduler has to balance
+                    available capacity, transfer time, and latency targets. This is a serving optimisation around the
+                    model. It is separate from MLA’s compression of each token entry and KDA’s fixed-size recurrent
+                    state.</p>
+
+                <h2 id="compare">11. What changes across the family</h2>
+                <div class="compare-wrap matrix">
+                    <table>
+                        <thead>
+                        <tr>
+                            <th>FAMILY</th>
+                            <th>PARAMETERS</th>
+                            <th>ARCHITECTURE / CONTEXT</th>
+                            <th>MAIN CHANGE</th>
+                        </tr>
+                        </thead>
+                        <tbody>
+                        <tr>
+                            <td><strong>k1.5</strong><br><small>2025</small></td>
+                            <td>not comprehensively disclosed in the report</td>
+                            <td>multimodal model, RL trajectories up to 128K</td>
+                            <td>long reasoning, policy optimisation, partial rollouts</td>
+                        </tr>
+                        <tr>
+                            <td><strong>Kimi-VL</strong><br><small>2025</small></td>
+                            <td>16B language / 2.8B active, ~400M vision encoder</td>
+                            <td>MoonViT + projector + Moonlight MoE, 128K</td>
+                            <td>native-resolution vision and efficient visual reasoning</td>
+                        </tr>
+                        <tr>
+                            <td><strong>K2</strong><br><small>2025</small></td>
+                            <td>1.04T / ~32B active</td>
+                            <td>MLA, 384 routed / top-8 + 1 shared, 128K at initial release</td>
+                            <td>larger sparse capacity, MuonClip, agent training</td>
+                        </tr>
+                        <tr>
+                            <td><strong>K2 Thinking</strong><br><small>2025</small></td>
+                            <td>K2-scale backbone</td>
+                            <td>MLA/MoE, 256K, INT4 QAT</td>
+                            <td>long reasoning interleaved with tool execution</td>
+                        </tr>
+                        <tr>
+                            <td><strong>K2.5</strong><br><small>2026</small></td>
+                            <td>K2-scale language backbone + vision encoder</td>
+                            <td>MoonViT-3D + MLA/MoE, 262K</td>
+                            <td>joint text/vision learning and parallel agents</td>
+                        </tr>
+                        <tr>
+                            <td><strong>Kimi Linear</strong><br><small>research branch, 2025</small></td>
+                            <td>48B / ~3B active</td>
+                            <td>3 KDA : 1 MLA, NoPE global layers</td>
+                            <td>bounded recurrent memory with direct global retrieval</td>
+                        </tr>
+                        <tr>
+                            <td><strong>K3</strong><br><small>2026</small></td>
+                            <td>~2.8T / 104B active</td>
+                            <td>69 KDA + 24 Gated MLA, Block AttnRes, LatentMoE, 1M</td>
+                            <td>combine sequence memory, depth selection, and native vision at scale</td>
+                        </tr>
+                        </tbody>
+                    </table>
+                </div>
+                <p>The changes address different budgets. MLA reduces stored KV state per token. KDA reduces how many
+                    layers require a growing token cache. MoE controls which parameters execute for each token.
+                    LatentMoE narrows the routed computation and communication. AttnRes controls which earlier depth
+                    features are read. Agent training determines how many useful model and tool steps the system can
+                    complete with those resources.</p>
+                <div class="reading-links"><strong>Continue by mechanism.</strong> Compare <a
+                        href="../../attention/#mla">MLA</a> with <a href="../../attention/#qsa">sparse retrieval</a>,
+                    review <a href="../../positional-encoding/#nope">NoPE and implicit order</a>, or follow the
+                    derivations for <a href="../../linear-attention-residuals/#kda">KDA</a> and <a
+                            href="../../linear-attention-residuals/#residual">attention across depth</a>. The <a
+                            href="../deepseek/">DeepSeek</a> and <a href="../qwen/">Qwen</a> histories provide useful
+                    comparisons for expert routing, hybrid token mixers, and multimodal interfaces.
+                </div>
+                <hr>
+                <section class="sources" id="sources"><h2>Primary sources</h2>
+                    <p>Dates below identify the first paper submission. Model-card specifications are used for
+                        release-specific deployment details. Author diagrams are embedded from the original sources
+                        without alteration and link to their full-size originals.</p>
+                    <ol>
+                        <li id="s1"><a href="https://arxiv.org/abs/2501.12599">Kimi k1.5: Scaling Reinforcement Learning
+                            with LLMs</a>, Kimi Team, January 2025. Reasoning RL and long-to-short transfer.
+                        </li>
+                        <li id="s2"><a href="https://arxiv.org/abs/2502.16982">Muon is Scalable for LLM Training</a>,
+                            February 2025. Moonlight and the scaled Muon recipe.
+                        </li>
+                        <li id="s3"><a href="https://arxiv.org/abs/2504.07491">Kimi-VL Technical Report</a>, April 2025,
+                            revised June 2025. <a href="https://github.com/MoonshotAI/Kimi-VL">Official repository</a>.
+                        </li>
+                        <li id="s4"><a href="https://arxiv.org/abs/2507.20534">Kimi K2: Open Agentic Intelligence</a>,
+                            July 2025. Architecture, MuonClip, and training. <a
+                                    href="https://github.com/MoonshotAI/Kimi-K2">Official repository</a>.
+                        </li>
+                        <li id="s5"><a href="https://huggingface.co/moonshotai/Kimi-K2-Thinking">Kimi K2 Thinking
+                            official model card</a>. Context, backbone, and native INT4 training.
+                        </li>
+                        <li id="s6"><a href="https://arxiv.org/abs/2602.02276">Kimi K2.5: Visual Agentic
+                            Intelligence</a>, February 2026. <a href="https://github.com/MoonshotAI/Kimi-K2.5">Official
+                            repository</a>.
+                        </li>
+                        <li id="s7"><a href="https://arxiv.org/abs/2510.26692">Kimi Linear: An Expressive, Efficient
+                            Attention Architecture</a>, October 2025. <a
+                                href="https://github.com/MoonshotAI/Kimi-Linear">Author architecture and
+                            implementations</a>.
+                        </li>
+                        <li id="s8"><a href="https://arxiv.org/abs/2603.15031">Attention Residuals</a>, March 2026. <a
+                                href="https://github.com/MoonshotAI/Attention-Residuals">Author repository</a>.
+                        </li>
+                        <li id="s9"><a href="https://arxiv.org/abs/2607.24653">Kimi K3: Open Frontier Intelligence</a>,
+                            July 2026. <a href="https://github.com/MoonshotAI/Kimi-K3">Official repository and full
+                                report</a>.
+                        </li>
+                        <li id="s10"><a href="https://arxiv.org/abs/2502.13189">MoBA: Mixture of Block Attention for
+                            Long-Context LLMs</a>, February 2025. <a href="https://github.com/MoonshotAI/MoBA">Official
+                            implementation</a>.
+                        </li>
+                        <li id="s11"><a href="https://arxiv.org/abs/2407.00079">Mooncake: A KVCache-centric
+                            Disaggregated Architecture for LLM Serving</a>, June 2024. <a
+                                href="https://github.com/kvcache-ai/Mooncake">Serving project</a>.
+                        </li>
+                    </ol>
+                </section>
+            </div>
+        </div>
+    </article>
+</main>
+<footer><a class="wordmark" href="../../"><span class="mark">∿</span> stucksam</a>
+    <p>Notes on learning machines.</p><span>© 2026</span></footer>
+</body>
+</html>

@@ -1,0 +1,112 @@
+.kimi-article .article-layout {
+    grid-template-columns: 190px minmax(0, 720px);
+}
+
+.kimi-article .prose {
+    min-width: 0;
+}
+
+.kimi-article .article-meta {
+    flex-wrap: wrap;
+}
+
+.kimi-article .prose h3 {
+    margin: 38px 0 14px;
+    font-size: 1.45rem;
+    line-height: 1.18;
+}
+
+.kimi-article .prose a {
+    color: var(--ink);
+    text-decoration-color: var(--coral);
+    text-underline-offset: 3px;
+}
+
+.kimi-article .equation {
+    overflow-x: auto;
+    line-height: 1.8;
+}
+
+.kimi-article .equation small {
+    display: block;
+    white-space: normal;
+    line-height: 1.5;
+}
+
+.author-figure {
+    margin: 30px 0 36px;
+    padding: 12px;
+    border: 1px solid var(--line);
+    background: #fff;
+}
+
+.author-figure a {
+    display: block;
+}
+
+.author-figure img {
+    display: block;
+    width: 100%;
+    height: auto;
+}
+
+.author-figure figcaption {
+    margin-top: 12px;
+    color: var(--muted);
+    font-size: .78rem;
+    line-height: 1.55;
+}
+
+.author-figure figcaption a {
+    display: inline;
+}
+
+.reading-links {
+    padding: 18px 20px;
+    background: #e9e5db;
+    border-left: 3px solid var(--blue);
+    margin: 25px 0 32px;
+    font-size: .9rem;
+    line-height: 1.7;
+}
+
+.kimi-article .roadmap {
+    grid-template-columns: repeat(5, 1fr);
+}
+
+.kimi-article .matrix table {
+    min-width: 710px;
+}
+
+.kimi-article .matrix td, .kimi-article .matrix th {
+    vertical-align: top;
+}
+
+.kimi-article .sources li {
+    margin: 12px 0;
+    overflow-wrap: anywhere;
+}
+
+@media (max-width: 820px) {
+    .kimi-article .article-layout {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .kimi-article .roadmap {
+        grid-template-columns: repeat(3, 1fr);
+    }
+}
+
+@media (max-width: 530px) {
+    .kimi-article .roadmap {
+        grid-template-columns: repeat(2, 1fr);
+    }
+
+    .author-figure {
+        padding: 6px;
+    }
+
+    .kimi-article .flow-diagram {
+        flex-wrap: wrap;
+    }
+}

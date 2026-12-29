@@ -232,6 +232,9 @@ def apply_mrope(q, k, position_ids, axis_widths):
                     triangular mask still exposes a token’s place: the first token can attend to one position, the next
                     to two, and so on. The model can learn to use this asymmetric computation graph as an implicit
                     clock.</p>
+                <p>The <a href="../llms/kimi/#k3">Kimi K3 architecture guide</a> shows how NoPE global attention works
+                    alongside order-sensitive recurrent layers. Its <a href="../llms/kimi/#moonvit">MoonViT section</a>
+                    also explains where spatial RoPE enters the vision pipeline.</p>
                 <div class="nope-diagram">
                     <div class="token">t₀<span>can see 1</span></div>
                     <div class="token">t₁<span>can see 2</span></div>

@@ -185,6 +185,8 @@ class MultiQueryAttention(nn.Module):
                 <p>DeepSeek’s MLA takes a different route. Rather than storing full keys and values—or simply sharing
                     them—it first compresses each token’s KV state into a small <strong>latent vector</strong>. That
                     latent is what enters the cache.</p>
+                <p>For applications of this mechanism across a model family, see the <a href="../llms/kimi/#k2">Kimi K2
+                    architecture</a> and the <a href="../llms/kimi/#k3">K3 hybrid of KDA and Gated MLA</a>.</p>
                 <div class="mechanism mla">
                     <div class="diagram-node"><b>token state</b><small>h<sub>t</sub></small></div>
                     <i>→</i>
