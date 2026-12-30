@@ -4,7 +4,7 @@
     <meta charset="UTF-8"/>
     <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
     <meta name="description"
-          content="A practical guide to dense, compressed, sparse, and cache-aware attention mechanisms."/>
+          content="A practical guide to dense, recurrent, compressed, and sparse attention, including Kimi Delta Attention and Mixture of Block Attention with PyTorch references."/>
     <title>Attention mechanisms — stucksam</title>
     <meta name="note:published" content="2026-07-01">
     <link rel="preconnect" href="https://fonts.googleapis.com"/>
@@ -26,8 +26,8 @@
             <p class="article-kicker">The mechanism that lets tokens consult one another.</p>
             <h1>Attention<br/><em>mechanisms</em></h1>
             <p class="article-dek">How a model chooses what to read: dense attention, KV-cache compression, sparse
-                long-context reads, and the layer-sharing designs behind DeepSeek and Qwen.</p>
-            <div class="article-meta"><span>29 min read</span><span>Updated Sep 2026</span></div>
+                recurrent memory, sparse long-context reads, and the designs behind DeepSeek, Qwen, and Kimi.</p>
+            <div class="article-meta"><span>43 min read</span><span>Updated Dec 2026</span></div>
         </header>
 
         <div class="article-layout">
@@ -37,7 +37,9 @@
                 <a href="#mha">Multi-head attention</a>
                 <a href="#mqa">Multi-query attention</a>
                 <a href="#mla">Multi-head latent attention</a>
+                <a href="#kda">Kimi Delta Attention</a>
                 <a href="#sparse">Sparse attention</a>
+                <a href="#moba">Mixture of Block Attention</a>
                 <a href="#dsa">DeepSeek Sparse Attention</a>
                 <a href="#csa">Compressed Sparse Attention</a>
                 <a href="#qsa">Qwen Sparse Attention</a>
@@ -53,9 +55,11 @@
                 </div>
 
                 <h2 id="why">Why attention?</h2>
-                <p>A recurrent model carries a fixed-size summary forward through a sequence. Attention removes that
-                    bottleneck: each position can directly read from every earlier position. It is both wonderfully
-                    expressive and, for long sequences, expensive.</p>
+                <p>A recurrent model carries a fixed-size summary forward through a sequence. Full softmax attention
+                    allows each position to read directly from every earlier position. That flexibility costs memory
+                    and computation as the sequence grows. The mechanisms below change what is stored, which entries
+                    are read, or how history is represented. KDA returns to recurrent memory with a more selective
+                    way to update it.</p>
                 <p>Each token produces three learned representations: a <strong>query</strong> that asks for
                     information, a <strong>key</strong> that says what it can be matched on, and a
                     <strong>value</strong> that carries the information to return.</p>
@@ -185,6 +189,8 @@ class MultiQueryAttention(nn.Module):
                 <p>DeepSeek’s MLA takes a different route. Rather than storing full keys and values—or simply sharing
                     them—it first compresses each token’s KV state into a small <strong>latent vector</strong>. That
                     latent is what enters the cache.</p>
+                <p>For applications of this mechanism across a model family, see the <a href="../llms/kimi/#k2">Kimi K2
+                    architecture</a> and the <a href="../llms/kimi/#k3">K3 hybrid of KDA and Gated MLA</a>.</p>
                 <div class="mechanism mla">
                     <div class="diagram-node"><b>token state</b><small>h<sub>t</sub></small></div>
                     <i>→</i>
@@ -260,11 +266,271 @@ class MultiHeadLatentAttention(nn.Module):
         y = torch.cat((y, torch.zeros_like(q_r)), -1).transpose(1,2).reshape(B,T,D)
         return self.out(y)</code></pre>
 
+                <h2 id="kda">Kimi Delta Attention <span>(KDA)</span></h2>
+                <p>KDA is a recurrent linear-attention mechanism. Instead of retaining a separate key and value for
+                    every token, each head keeps a matrix that maps key directions to value vectors. On every new
+                    token it weakens selected parts of that memory, checks what the current key retrieves, and writes
+                    a correction. Kimi Linear introduces channel-wise forgetting into the gated delta rule.
+                    <a href="https://arxiv.org/html/2510.26692v2#S3">[Kimi Linear, §3]</a></p>
+                <p>This changes the memory itself, rather than finding a cheaper way to search the same token cache.
+                    For how KDA fits into a complete model, see <a href="../llms/kimi/#linear">Kimi Linear</a> and the
+                    later <a href="../llms/kimi/#k3">K3 architecture</a>. The separate
+                    <a href="../linear-attention-residuals/#lineage">Kimi Linear and Attention Residuals note</a>
+                    follows the progression from additive memory to the delta rule and then contrasts attention over
+                    tokens with attention over network depth.</p>
+                <h3>Start with a matrix that remembers associations</h3>
+                <p>For one head, let S have d<sub>k</sub> rows and d<sub>v</sub> columns. A key k has
+                    d<sub>k</sub> components, a value v has d<sub>v</sub> components, and S<sup>T</sup>k is the value
+                    that the memory currently associates with that key. In the simplest unnormalized linear
+                    attention, a new association is just added:</p>
+                <div class="equation compact-equation">S<sub>t</sub> = S<sub>t−1</sub> +
+                    k<sub>t</sub>v<sub>t</sub><sup>T</sup><br>o<sub>t</sub> = S<sub>t</sub><sup>T</sup>q<sub>t</sub></div>
+                <p>The outer product kv<sup>T</sup> writes a value along a key direction. Because the output can be
+                    expanded as a sum of (q<sub>t</sub><sup>T</sup>k<sub>j</sub>)v<sub>j</sub> terms, the matrix
+                    represents a content-dependent weighted read of the past. Unlike softmax attention, this formula
+                    has neither a probability distribution over tokens nor a softmax denominator. Repeated writes
+                    with similar keys accumulate, including writes that contradict an earlier association.</p>
+                <h3>The delta rule corrects a prediction instead of adding another copy</h3>
+                <p>Suppose a key already retrieves [2, 4], while its new value should be [6, 8]. Adding [6, 8] again
+                    would reinforce the old content as well. A corrective update instead writes the difference,
+                    [4, 4], scaled by an update rate β. This can be derived by asking the matrix to reduce a small
+                    squared prediction error:</p>
+                <div class="equation compact-equation">ℒ(S) = ½‖S<sup>T</sup>k − v‖²<br>∇<sub>S</sub>ℒ =
+                    k(S<sup>T</sup>k − v)<sup>T</sup><br>S′ = S + βk(v − S<sup>T</sup>k)<sup>T</sup></div>
+                <p>Here β is a learned write strength for each token and head, rather than the optimizer’s learning
+                    rate for the model’s parameters. With a unit-length key and β = 1, that key retrieves the new
+                    value exactly after this update. β = ½ moves its retrieved value halfway toward the target.
+                    Associations along perpendicular key directions remain unchanged by the correction. Similar,
+                    nonperpendicular keys can still interfere, so this is not an unlimited dictionary.</p>
+                <h3>Forget selected key channels, then make the correction</h3>
+                <p>KDA first multiplies each row of S by its own retention coefficient α. One row might retain 99%
+                    of its contents while another retains only 20%. A scalar retention coefficient would weaken all
+                    rows in a head equally. These rows are learned feature directions, not manually assigned topics.
+                    The model learns which directions should persist for the current input.</p>
+                <div class="attention-pipeline">
+                    <div><b>Decay rows</b><span>α scales the old state</span></div><i>→</i>
+                    <div><b>Retrieve and correct</b><span>β controls the write</span></div><i>→</i>
+                    <div><b>Read updated state</b><span>query returns a value</span></div>
+                </div>
+                <p class="math-label">KDA · ONE HEAD, ONE TOKEN</p>
+                <div class="equation compact-equation">S̃ = Diag(α<sub>t</sub>)S<sub>t−1</sub><br>
+                    r<sub>t</sub> = S̃<sup>T</sup>k<sub>t</sub>, &nbsp; e<sub>t</sub> = v<sub>t</sub> − r<sub>t</sub><br>
+                    S<sub>t</sub> = S̃ + β<sub>t</sub>k<sub>t</sub>e<sub>t</sub><sup>T</sup><br>
+                    o<sub>t</sub> = S<sub>t</sub><sup>T</sup>q<sub>t</sub></div>
+                <p>Read these operations in order. The retrieved value comes from the <em>decayed</em> state. β
+                    multiplies the entire error correction once. The query reads after the write, so a token can use
+                    its own value without reading any future token. Expanding the correction gives the paper’s
+                    equivalent transition, (I − βkk<sup>T</sup>)Diag(α)S + βkv<sup>T</sup>.</p>
+                <div class="callout"><strong>A small worked example.</strong> Start with state rows [2, 4] and
+                    [3, 5], retention α = [0.5, 1], and key k = [1, 0]. The decayed rows are [1, 2] and [3, 5].
+                    For value [7, 8] and β = 0.5, the error is [6, 6]. The correction adds [3, 3] to the first row
+                    and nothing to the second. The new rows are [4, 5] and [3, 5]. A query [1, 0] reads [4, 5].
+                    Forgetting and writing performed distinct operations.</div>
+                <h3>What surrounds the state update in a KDA layer?</h3>
+                <p>Kimi Linear forms q, k, and v with learned projections followed by short causal convolutions and
+                    SiLU, also called Swish. The convolution lets a channel use a few preceding positions before the
+                    recurrent update. It does not see future positions. Queries and keys are then L2-normalized.
+                    A low-rank projection generates channel-wise decay, a sigmoid generates β, and the output passes
+                    through per-head RMS normalization, a separate sigmoid output gate, and a final projection.
+                    <a href="https://arxiv.org/html/2510.26692v2#S4">[Kimi Linear, §4]</a></p>
+                <p>The controls have different jobs. α decides how much old state survives. β decides how strongly
+                    the current association is corrected. The output gate decides which retrieved features are passed
+                    to the next layer. Closing the output gate does not erase the underlying recurrent state.</p>
+                <p>The original released implementation represents retention through its logarithm:</p>
+                <div class="equation compact-equation">z = W<sub>α,up</sub>W<sub>α,down</sub>x + b<br>
+                    log α = −exp(A) · softplus(z), &nbsp; α = exp(log α)<br>
+                    β = sigmoid(W<sub>β</sub>x)</div>
+                <p>A is learned per head and z varies per key channel. Softplus returns a positive number, so
+                    log α is negative and α lies between zero and one. A negative log close to zero retains memory,
+                    while a more negative value forgets it faster. The reference below uses that original
+                    parameterization. K3’s later <a href="../llms/kimi/#k3">bounded decay</a> is a separate change.
+                    <a href="https://huggingface.co/moonshotai/Kimi-Linear-48B-A3B-Instruct/blob/main/modeling_kimi.py">[Released model code]</a>
+                    <a href="https://github.com/fla-org/flash-linear-attention/blob/main/fla/ops/kda/gate.py">[Gate implementation]</a></p>
+                <h3>PyTorch: an explicit update and a stateful sequence</h3>
+                <p>The following step supports a batch and any number of heads. State has shape [B, H,
+                    d<sub>k</sub>, d<sub>v</sub>], q, k, and α have shape [B, H, d<sub>k</sub>], v has shape
+                    [B, H, d<sub>v</sub>], and β has shape [B, H]. The ellipsis in <code>einsum</code> preserves
+                    those batch and head dimensions.</p>
+                <p class="code-label">PYTORCH REFERENCE · KDA RECURRENCE</p>
+                <pre><code>import torch
+
+def kda_step(state, q, k, v, alpha, beta, scale=1.0):
+    # q/k are already L2-normalized. alpha is retention, not log(alpha).
+    decayed = alpha.unsqueeze(-1) * state
+    prediction = torch.einsum("...kv,...k-&gt;...v", decayed, k)
+    error = v - prediction
+    state = decayed + beta[..., None, None] * k[..., :, None] * error[..., None, :]
+    output = torch.einsum("...kv,...k-&gt;...v", state, q) * scale
+    return output, state
+
+def kda_recurrent(q, k, v, alpha, beta, initial_state=None, scale=1.0):
+    # q/k/alpha: [B,T,H,dk], v: [B,T,H,dv], beta: [B,T,H]
+    dtype = torch.float32 if q.dtype in (torch.float16, torch.bfloat16) else q.dtype
+    shape = (q.size(0), q.size(2), q.size(3), v.size(3))
+    state = (q.new_zeros(shape, dtype=dtype) if initial_state is None
+             else initial_state.to(dtype))
+    q, k, v_float, alpha, beta = (x.to(dtype) for x in (q, k, v, alpha, beta))
+    outputs = []
+    for t in range(q.size(1)):
+        y, state = kda_step(state, q[:, t], k[:, t], v_float[:, t],
+                            alpha[:, t], beta[:, t], scale)
+        outputs.append(y)
+    return torch.stack(outputs, dim=1).to(v.dtype), state</code></pre>
+                <p><code>scale=1</code> follows the written recurrence. The projected layer in the downloadable
+                    reference scales queries by 1/√d<sub>k</sub>, as the released kernels do. This changes the read’s
+                    magnitude, not the state update. FP16 and BF16 inputs accumulate state in FP32. Carrying the final
+                    state into a second call continues the same recurrence. Streaming a complete KDA layer also needs
+                    the short convolution’s recent inputs, which this state alone does not contain.</p>
+                <p>The complete <a href="reference_attention.py">reference module</a> includes input checks and
+                    <code>KimiDeltaAttention</code>, a trainable layer with projections, convolutions, decay, β,
+                    normalization, and output gating. It runs with ordinary PyTorch on CPU. It illustrates the
+                    computation rather than loading a Kimi checkpoint or reproducing the fast training kernel.</p>
+                <h3>Why it scales, and what it gives up</h3>
+                <p>One update costs O(d<sub>k</sub>d<sub>v</sub>) work per head and the state always contains
+                    H·d<sub>k</sub>·d<sub>v</sub> numbers per sequence and layer. At a fixed head size, generation
+                    cost and recurrent memory do not grow with the number of previous tokens. A whole sequence takes
+                    O(T·H·d<sub>k</sub>·d<sub>v</sub>) work for this recurrence. Projections and convolutions add
+                    their own costs. “Linear” describes scaling with sequence length, not a purely linear function
+                    of the inputs.</p>
+                <p>A Python loop is useful for checking correctness, but makes poor use of a GPU during training.
+                    Production KDA kernels group tokens into chunks, calculate interactions within a chunk using
+                    matrix operations, and pass state between chunks. The transition combines diagonal row scaling
+                    with a rank-one correction, so it can be rearranged without constructing a general dense
+                    transition matrix for every token. The sequential reference keeps those semantics visible.</p>
+                <p>The fixed state has finite capacity. It cannot promise lossless retrieval of an arbitrary earlier
+                    passage. That is why the <a href="https://github.com/MoonshotAI/Kimi-Linear">Kimi Linear
+                    model</a> repeats three KDA layers and one MLA layer. Its global MLA layers use
+                    <a href="../positional-encoding/#nope">NoPE</a>, while KDA’s ordered updates and decay carry
+                    sequence-order information. The hybrid still has growing KV caches in its MLA layers.</p>
+
                 <h2 id="sparse">Sparse attention</h2>
                 <p>Sparse attention is the general idea of not giving every query a full, expensive read of the past. A
                     model first identifies a small candidate set, then uses normal attention on only those candidates.
-                    The candidates can be individual tokens, as in DSA, or learned blocks of tokens, as in CSA. This
-                    section introduces the principle before the specific DeepSeek designs that apply it.</p>
+                    The candidates can be individual tokens, as in DSA, original-token blocks, as in MoBA and QSA,
+                    or learned compressed entries, as in CSA. Some sparse patterns are fixed, such as a sliding
+                    window, while others depend on the query. The following sections distinguish the search used to
+                    choose entries from the attention calculation that reads them.</p>
+
+                <h2 id="moba">Mixture of Block Attention <span>(MoBA)</span></h2>
+                <p>MoBA divides a sequence into contiguous blocks, selects blocks independently for each query and
+                    attention head, and runs softmax attention over their original tokens. Its routing rule introduces
+                    no extra learned parameters. The “mixture” is a choice of context blocks, rather than a choice of
+                    feed-forward experts. <a href="https://arxiv.org/html/2502.13189v1#S2">[MoBA, §2]</a></p>
+                <p>Unlike <a href="#kda">KDA</a>, MoBA keeps token-level keys and values. Unlike CSA, it does not
+                    replace those tokens with compressed values during the main read. Averaging keys creates a
+                    compact <em>search index</em>, but attention still retrieves the actual token representations.</p>
+                <h3>Pool keys for routing, then read the selected tokens</h3>
+                <p>Let a block contain C tokens. For each head, average that block’s keys to produce one routing
+                    vector k̄. A query scores completed earlier blocks by its dot product with their average keys.
+                    The best historical blocks are selected, and the query’s own block is always included.</p>
+                <div class="attention-pipeline">
+                    <div><b>Mean key per block</b><span>routing index only</span></div><i>→</i>
+                    <div><b>Select past blocks</b><span>always add current block</span></div><i>→</i>
+                    <div><b>Read original KV</b><span>one token-level softmax</span></div>
+                </div>
+                <div class="equation compact-equation">k̄<sub>b,h</sub> =
+                    (1 / |block b|) Σ<sub>j∈block b</sub> k<sub>j,h</sub><br>
+                    g<sub>t,b,h</sub> = q<sub>t,h</sub><sup>T</sup>k̄<sub>b,h</sub><br>
+                    R<sub>t,h</sub> = TopK<sub>k−1</sub>({g<sub>t,b,h</sub> : b &lt; block(t)}) ∪ {block(t)}<br>
+                    J<sub>t,h</sub> = {j : block(j) ∈ R<sub>t,h</sub>, j ≤ t}<br>
+                    o<sub>t,h</sub> = Σ<sub>j∈J</sub>
+                    softmax<sub>j∈J</sub>(q<sub>t,h</sub><sup>T</sup>k<sub>j,h</sub> / √d) v<sub>j,h</sub></div>
+                <p>Here <code>top_k</code> counts the current block too. With <code>top_k=3</code>, at most two
+                    historical blocks are selected. Early queries may have fewer available. Routing depends on the
+                    query token and the head, so two tokens in one block need not select the same history, and two
+                    heads can read different passages. The official implementation follows this convention.
+                    <a href="https://github.com/MoonshotAI/MoBA/blob/master/moba/moba_efficient.py">[Official MoBA code]</a></p>
+                <h3>Keep routing and attention causal</h3>
+                <p>A mean over a completed earlier block contains only past information. The current block is
+                    different, because its later keys may not yet exist. Its inclusion must not depend on a score
+                    computed from those future keys. MoBA includes that block unconditionally, then masks its future
+                    tokens during the actual attention read. The reference only scores blocks strictly before the
+                    query’s block. That keeps both selection and attention causal.</p>
+                <p>For example, consider 13 tokens split into blocks of four: positions 0–3, 4–7, 8–11, and 12.
+                    For the query at position 10 with <code>top_k=2</code>, routing chooses either 0–3 or 4–7.
+                    The current block contributes positions 8, 9, and 10. Position 11 is masked, and position 12 is
+                    not a routing candidate. With a query at position 12, the earlier 8–11 block becomes eligible.</p>
+                <h3>Use one normalization across all selected tokens</h3>
+                <p>The output is one softmax over the union of selected tokens. It is not an equal average of
+                    independently normalized block outputs. If one block’s tokens have much stronger scores, that
+                    block should receive more total probability. An efficient kernel can process blocks separately
+                    and merge their outputs using their softmax normalization factors. The reference gathers the
+                    chosen tokens first, making the joint normalization explicit.</p>
+                <p>The hard Top-K choice is not differentiable. Within a selected route, ordinary attention still
+                    trains q, k, and v through their token scores and values. The routing vectors reuse those keys,
+                    rather than coming from a separate learned indexer. This differs from DSA’s and QSA’s dedicated
+                    search machinery. Choosing a block also makes every token in it available, so a poor block mean
+                    can hide a useful isolated token from that query.</p>
+                <h3>PyTorch: gather selected blocks without a full attention matrix</h3>
+                <p>This function takes q and k with shape [B, T, H, d<sub>k</sub>] and v with shape
+                    [B, T, H, d<sub>v</sub>]. It processes one query block at a time and gathers only selected
+                    historical tokens plus the current block. The last block can be shorter than C, and does not
+                    need padding. Every batch item has the same valid sequence length.</p>
+                <p class="code-label">PYTORCH REFERENCE · MOBA BLOCK SELECTION AND TOKEN READ</p>
+                <pre><code>import torch
+
+def moba_attention(q, k, v, block_size=4, top_k=3):
+    if block_size &lt; 1 or top_k &lt; 1:
+        raise ValueError("block_size and top_k must be positive")
+    B, T, H, d = q.shape
+    qh, kh, vh = (x.transpose(1, 2) for x in (q, k, v))
+    dtype = torch.float32 if q.dtype in (torch.float16, torch.bfloat16) else q.dtype
+    complete = T // block_size
+    means = kh[:, :, :complete * block_size].to(dtype).reshape(
+        B, H, complete, block_size, d).mean(-2)
+    bi = torch.arange(B, device=q.device)[:, None, None, None]
+    hi = torch.arange(H, device=q.device)[None, :, None, None]
+    offsets = torch.arange(block_size, device=q.device)
+    outputs = []
+    for start in range(0, T, block_size):
+        end = min(start + block_size, T)
+        query = qh[:, :, start:end].to(dtype)
+        block = start // block_size
+        keep = min(top_k - 1, block)  # current block uses one slot
+        local = torch.arange(start, end, device=q.device)
+        indices = local.view(1, 1, 1, -1).expand(B, H, end - start, -1)
+        if keep:
+            scores = query @ means[:, :, :block].transpose(-1, -2)
+            selected = scores.topk(keep, dim=-1).indices
+            past = (selected[..., None] * block_size + offsets).flatten(-2)
+            indices = torch.cat((past, indices), dim=-1)
+        selected_k = kh[bi, hi, indices].to(dtype)
+        selected_v = vh[bi, hi, indices].to(dtype)
+        logits = (query.unsqueeze(-2) * selected_k).sum(-1) * d ** -0.5
+        positions = torch.arange(start, end, device=q.device)
+        future = indices &gt; positions[None, None, :, None]
+        weights = logits.masked_fill(future, float("-inf")).softmax(-1)
+        outputs.append((weights.unsqueeze(-1) * selected_v).sum(-2))
+    return torch.cat(outputs, dim=2).transpose(1, 2).to(v.dtype)</code></pre>
+                <p>The <a href="reference_attention.py">complete module</a> adds shape checks and a projected
+                    <code>MixtureOfBlockAttention</code> layer. The function uses existing q, k, and v, so a model’s
+                    positional encoding belongs before this call. This MHA-style reference omits packed sequences,
+                    GQA, dropout, and incremental KV-cache management. Its Python block loop and gathers demonstrate
+                    sparse reads, but are not a replacement for the official fused kernels.</p>
+                <h3>What improves, and what still grows with context?</h3>
+                <p>With C tokens per block, routing compares a query with roughly T/C summaries. Core attention then
+                    reads at most kC original tokens. Ignoring projections, the costs over a sequence are roughly
+                    O(H·T²·d/C) for routing and O(H·T·kC·d) for the token reads, plus O(H·T·d) to pool keys.
+                    Fixed C and k do not make the complete algorithm linear in T, because routing still searches
+                    an increasing number of blocks.</p>
+                <p>MoBA also retains O(T) token KV storage. Selecting fewer blocks saves attention work and read
+                    bandwidth, rather than guaranteeing a smaller persistent cache. A larger block reduces the search
+                    index but makes each selected read less selective. A smaller block makes routing more expensive
+                    and gives finer control. Increasing k exposes more context at higher core-attention cost.</p>
+                <p>Two limits help check an implementation. With <code>top_k=1</code>, it becomes causal attention
+                    within the current block. When k covers every available block, it matches full causal attention.
+                    These limits also clarify the trade-off: between them, excluded tokens receive no probability
+                    at all for that query. MoBA is not generally numerically equivalent to dense attention.</p>
+                <p>See <a href="../llms/kimi/#systems">MoBA’s role in the Kimi research family</a> for its model
+                    context, rather than assuming it appears in every released Kimi checkpoint. For the related
+                    block-search approach with a separate trained indexer, continue to <a href="#qsa">QSA</a>.</p>
+                <div class="callout"><strong>Run the references.</strong> Download
+                    <a href="reference_attention.py">reference_attention.py</a> and
+                    <a href="test_kimi_attention.py">test_kimi_attention.py</a> into an <code>attention/</code>
+                    directory. With PyTorch installed, run the command below from its parent directory. The tests
+                    compare KDA with an explicit transition matrix, check continued state and gradients, and compare
+                    MoBA with independently constructed dense masks, including causality and partial blocks.</div>
+                <pre><code>python -m unittest discover -s attention -p test_kimi_attention.py -v</code></pre>
 
                 <h2 id="dsa">DeepSeek Sparse Attention <span>(DSA)</span></h2>
                 <p>DeepSeek-V3.2 is the first model in this sequence to make the <em>read pattern</em> sparse. MLA
@@ -481,6 +747,18 @@ output = torch.einsum("bthr,brd-&gt;bthd", scores.softmax(-1), values)</code></p
                         </thead>
                         <tbody>
                         <tr>
+                            <td><strong>KDA</strong></td>
+                            <td>Fixed-size matrix state per recurrent layer</td>
+                            <td>Independent states and gates</td>
+                            <td>Recurrent layers in hybrid models</td>
+                        </tr>
+                        <tr>
+                            <td><strong>MoBA</strong></td>
+                            <td>Token KV, selected block reads</td>
+                            <td>Per-head block selection</td>
+                            <td>Long-context token retrieval</td>
+                        </tr>
+                        <tr>
                             <td><strong>DSA</strong></td>
                             <td>Top-K individual MLA latents</td>
                             <td>full main-attention reads</td>
@@ -613,7 +891,9 @@ output = attend_selected(q, keys, values, indices)</code></pre>
                 </div>
                 <p>These mechanisms solve the same operational problem: keep decoding fast as a sequence grows. MHA
                     spends memory to maximise flexibility. MQA compresses decisively, GQA chooses a compromise, and MLA
-                    learns a compact memory representation. DSA makes reads selective. CSA and HCA add learned sequence
+                    learns a compact memory representation. KDA maintains a fixed-size recurrent state instead of a
+                    token cache in its layers. MoBA selects original-token blocks, while DSA makes individual token
+                    reads selective. CSA and HCA add learned sequence
                     compression. QSA compresses only the search index, then restores token detail for the selected read.
                     CSA2 avoids repeating retrieval work across layers. The best choice depends on
                     context length, the architecture around attention, and the serving hardware.</p>
@@ -622,7 +902,9 @@ output = attend_selected(q, keys, values, indices)</code></pre>
                 <p class="sources"><strong>Further reading</strong><br/><a href="https://arxiv.org/abs/1706.03762">Attention
                     Is All You Need</a> · <a href="https://arxiv.org/abs/1911.02150">Fast Transformer Decoding: One
                     Write-Head is All You Need</a> · <a href="https://arxiv.org/abs/2405.04434">DeepSeek-V2: A Strong,
-                    Economical, and Efficient Mixture-of-Experts Language Model</a> · <a id="v32-source"
+                    Economical, and Efficient Mixture-of-Experts Language Model</a> · <a id="kda-source"
+                    href="https://arxiv.org/abs/2510.26692">Kimi Linear: Kimi Delta Attention</a> · <a id="moba-source"
+                    href="https://arxiv.org/abs/2502.13189">MoBA: Mixture of Block Attention for Long-Context LLMs</a> · <a id="v32-source"
                                                                                          href="https://arxiv.org/html/2512.02556">DeepSeek-V3.2:
                     DeepSeek Sparse Attention</a> · <a id="v4-source"
                                                        href="https://arxiv.org/html/2606.19348">DeepSeek-V4: Hybrid

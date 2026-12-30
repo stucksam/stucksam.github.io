@@ -1,0 +1,15 @@
+.notes-page {
+    width: min(1180px, calc(100% - 48px));
+    padding-bottom: 72px;
+}
+
+.notes-page .note {
+    padding-top: 16px;
+    padding-bottom: 16px;
+}
+
+@media (max-width: 530px) {
+    .notes-page {
+        width: calc(100% - 32px);
+    }
+}
