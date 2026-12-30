@@ -1,0 +1,1165 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description"
+          content="A detailed GLM architecture guide, from the GLM-4 decoder and vision models to GLM-4.5, GLM-5, IndexShare, GLM-5.3-Flash, and looped GLM-5.4.">
+    <meta name="note:published" content="2026-12-30">
+    <meta name="note:title" content="GLM: from dense assistants to sparse memory and shared computation">
+    <title>GLM architectures — stucksam</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:opsz,wght@9..40,400;9..40,500;9..40,600;9..40,700&family=Source+Serif+4:opsz,wght@8..60,500;8..60,600&display=swap"
+          rel="stylesheet">
+    <link rel="stylesheet" href="../../styles.css">
+    <link rel="stylesheet" href="../../attention/article.css">
+    <link rel="stylesheet" href="../deepseek/deepseek.css">
+    <link rel="stylesheet" href="glm.css">
+</head>
+<body>
+<header class="site-header article-header">
+    <a class="wordmark" href="../../" aria-label="stucksam home"><span class="mark">∿</span> stucksam</a>
+    <a class="back-link" href="../">← Language models</a>
+</header>
+<main class="article glm-article">
+    <article>
+        <header class="article-hero">
+            <p class="eyebrow"><span></span> Architecture · field guide</p>
+            <p class="article-kicker">How GLM changes the work performed for each token.</p>
+            <h1>GLM<br><em>architectures</em></h1>
+            <p class="article-dek">From the GLM-4 decoder and visual inputs to sparse experts, compressed memory,
+                shared retrieval, and repeated computation through the same layers.</p>
+            <div class="article-meta"><span>55 min read</span><span>Updated Dec 2026</span><span>Reports, code, and author figures</span>
+            </div>
+        </header>
+        <div class="article-layout">
+            <aside class="toc" aria-label="Table of contents">
+                <p>ON THIS PAGE</p>
+                <a href="#lineage">1. The modern GLM lineage</a>
+                <a href="#glm4">2. GLM-4: the dense baseline</a>
+                <a class="toc-sub" href="#positions">Position and long context</a>
+                <a href="#vision">3. GLM-4V to GLM-4.6V</a>
+                <a class="toc-sub" href="#vision-position">Images, video, and position</a>
+                <a href="#glm45">4. GLM-4.5: sparse experts</a>
+                <a class="toc-sub" href="#routing">Routing and load balance</a>
+                <a href="#glm5">5. GLM-5: attention and optimization</a>
+                <a class="toc-sub" href="#muon-split">Muon Split</a>
+                <a class="toc-sub" href="#dsa">Sparse attention and MTP</a>
+                <a href="#agent-training">6. Training a long-running agent</a>
+                <a href="#glm52">7. GLM-5.2 and GLM-5.3</a>
+                <a class="toc-sub" href="#indexshare">IndexCache and IndexShare</a>
+                <a href="#flash">8. GLM-5.3-Flash</a>
+                <a class="toc-sub" href="#indexpool">IndexPool and residual streams</a>
+                <a href="#loop">9. GLM-5.4: looped layers</a>
+                <a href="#compare">10. Compare the actual changes</a>
+                <a href="#sources">Primary sources</a>
+            </aside>
+            <div class="prose">
+                <p class="lead">A GLM model processes a token by reading context, transforming its features, and passing
+                    the result through more layers. The interesting changes are in how much of the model executes,
+                    how history is stored and searched, and whether a later layer can reuse work already done. This
+                    guide follows those changes from GLM-4 to the modern GLM-5 family.</p>
+                <div class="reading-links"><strong>Companion explanations.</strong> The
+                    <a href="../../attention/#mha">attention guide</a> introduces queries, keys, values, and the KV
+                    cache. Its <a href="../../attention/#mla">MLA</a>, <a href="../../attention/#dsa">DSA</a>, and
+                    <a href="../../attention/#kda">KDA</a> sections include reference implementations. The
+                    <a href="../../positional-encoding/#rope">positional encoding guide</a> develops RoPE and its
+                    <a href="../../positional-encoding/#mrope">multimodal extension</a>. Here the emphasis is on
+                    what GLM changes around those mechanisms and why the combination matters.
+                </div>
+
+                <h2 id="lineage">1. Start with the modern decoder, then follow the branches</h2>
+                <p>GLM stands for General Language Model. The original research predates this guide, but understanding
+                    the current models does not require reconstructing every earlier pretraining objective. ChatGLM2
+                    and ChatGLM3 provide a short bridge into GLM-4’s dense assistant architecture. GLM-4.5 replaces
+                    most dense feed-forward blocks with sparsely selected experts. GLM-5 combines that approach with
+                    latent KV compression and selective attention. Later models reduce repeated search, introduce
+                    recurrent memory, or execute some layers more than once.</p>
+                <div class="roadmap" aria-label="Modern GLM architecture milestones">
+                    <div><b>2024</b><strong>GLM-4 / 4V</strong><span>dense decoder, long context, visual input</span>
+                    </div>
+                    <div><b>2025</b><strong>GLM-4.5</strong><span>MoE, Muon, reasoning and agent training</span></div>
+                    <div><b>FEB 2026</b><strong>GLM-5</strong><span>MLA, DSA, Muon Split, shared MTP</span></div>
+                    <div><b>JUN 2026</b><strong>GLM-5.2 / 5.3</strong><span>shared index work, then post-training</span>
+                    </div>
+                    <div><b>AUG
+                        2026</b><strong>GLM-5.3-Flash</strong><span>KDA and sparse attention, native vision</span></div>
+                    <div><b>LATE 2026</b><strong>GLM-5.4</strong><span>shared layers executed in two passes</span></div>
+                </div>
+                <p>The visual models are a connected branch, not a guarantee that each language release has the same
+                    vision encoder. Likewise, GLM-5.3 and GLM-5.3-Flash do not share an identical backbone. The former
+                    continues GLM-5.2 through post-training, while Flash starts from a newly trained hybrid model.
+                    GLM-5.4’s disclosure describes adapting a GLM-5 base into a looped network. These distinctions
+                    matter more than the order of the version numbers. <a href="#s9">[9]</a> <a href="#s10">[10]</a>
+                    <a href="#s12">[12]</a></p>
+
+                <h2 id="glm4">2. GLM-4: establish what one dense decoder layer does</h2>
+                <p>The ChatGLM family report describes a move toward efficient attention, RMS normalization, gated
+                    feed-forward layers, longer context, and instruction alignment. ChatGLM2 introduces shared KV
+                    attention and a 32K window. ChatGLM3 develops the tool interface. GLM-4 provides the useful dense
+                    baseline for the later architecture changes, with GLM-4-9B as an open checkpoint and All Tools as
+                    a trained capability to choose and use tools. <a href="#s1">[1]</a></p>
+                <h3>2.1 Two transformations, connected by residual additions</h3>
+                <p>Let x<sub>l,t</sub> be token t’s feature vector entering layer l. In a decoder block, attention
+                    first gathers relevant information from earlier positions. A feed-forward network then transforms
+                    the resulting features independently at each position. Each sublayer receives a normalized input,
+                    and its result is added to the running representation:</p>
+                <div class="equation compact-equation">u<sub>l,t</sub> = x<sub>l,t</sub> +
+                    Attn<sub>l</sub>(RMSNorm(x<sub>l</sub>))<sub>t</sub><br>
+                    x<sub>l+1,t</sub> = u<sub>l,t</sub> + FFN<sub>l</sub>(RMSNorm(u<sub>l,t</sub>))
+                </div>
+                <p>The residual additions let a layer contribute a correction rather than replace everything already
+                    represented. RMSNorm divides a vector by its root-mean-square magnitude, then applies learned
+                    feature scales. Unlike LayerNorm, it does not subtract the feature mean. The useful effect is to
+                    give the next transformation an input whose scale is controlled:</p>
+                <div class="equation compact-equation">RMSNorm(x)<sub>i</sub> =
+                    γ<sub>i</sub>x<sub>i</sub> / √(D<sup>−1</sup>Σ<sub>j</sub>x<sub>j</sub>² + ε)
+                </div>
+                <p>D is the hidden width, γ is learned, and ε prevents division by a value too close to zero. This
+                    normalization does not decide which earlier tokens are useful. That is the attention sublayer’s
+                    job. It also does not itself make a longer prompt fit into memory.</p>
+                <figure class="concept-figure">
+                    <div class="block-flow">
+                        <div><b>Normalize</b><span>Control feature scale before the next operation.</span></div>
+                        <div><b>Read context</b><span>Queries mix the visible token values.</span></div>
+                        <div><b>Add and normalize</b><span>Keep the running representation and prepare it again.</span>
+                        </div>
+                        <div><b>Transform features</b><span>A gated FFN writes a position-wise correction.</span></div>
+                    </div>
+                    <figcaption>Conceptual decoder block. Both attention and the FFN have a residual addition. Later
+                        GLM models change the reading path, replace the FFN with experts, or expand the residual paths.
+                    </figcaption>
+                </figure>
+                <h3>2.2 Share cached keys and values, while keeping many queries</h3>
+                <p>Grouped-query attention, or GQA, gives several query heads a common key/value head. If g(h) maps
+                    query head h to its KV group, the head’s calculation is:</p>
+                <div class="equation compact-equation">a<sub>t,j,h</sub> =
+                    softmax<sub>j≤t</sub>(q<sub>t,h</sub><sup>T</sup>k<sub>j,g(h)</sub> / √d)<br>
+                    o<sub>t,h</sub> = Σ<sub>j≤t</sub>a<sub>t,j,h</sub>v<sub>j,g(h)</sub></div>
+                <p>Several queries can ask different questions of the same stored history. With H<sub>KV</sub> KV
+                    heads and a common key/value width d, one layer’s cache contains approximately
+                    2·T·H<sub>KV</sub>·d numbers per sequence. Reducing H<sub>KV</sub> saves memory and read bandwidth
+                    during generation. It does not remove the comparison with every visible token. The
+                    <a href="../../attention/#mqa">MQA/GQA explanation</a> develops that trade-off.</p>
+                <p>There is no requirement that every checkpoint called GLM-4 has the same dimensions. For example,
+                    the released GLM-4-32B-0414 configuration lists 48 query heads and two KV heads, so 24 query heads
+                    share each KV group. It also lists 61 decoder layers and a hidden width of 6,144. These are
+                    properties of that release, not numbers to apply retrospectively to GLM-4-9B or an undisclosed
+                    API model. <a href="#s2">[2]</a></p>
+                <h3>2.3 A dense SwiGLU block transforms every token</h3>
+                <p>GLM-4 uses SwiGLU, a gated feed-forward transformation. Two projections expand the same input. One
+                    is passed through SiLU, which smoothly suppresses some negative inputs, and multiplies the other
+                    element by element. A third projection returns to the model width:</p>
+                <div class="equation compact-equation">FFN(x) = W<sub>down</sub>[SiLU(W<sub>gate</sub>x) ⊙
+                    (W<sub>up</sub>x)]<br>SiLU(z) = z · sigmoid(z)
+                </div>
+                <p>The gate is a learned feature filter. It is not an MoE router, because every token still executes
+                    this same FFN. Expanding its intermediate width increases both its parameter count and the work
+                    for every token. GLM-4.5 later changes that relationship by giving the model many FFNs and running
+                    only a selected subset.</p>
+                <h3 id="positions">2.4 Position, context extension, and the meaning of “2D”</h3>
+                <p>RoPE rotates paired query/key channels according to position, making their dot products sensitive
+                    to relative offsets. Partial RoPE rotates only part of each head and leaves other channels
+                    available for unrotated content matching. The 0414 configuration sets that rotary fraction to
+                    one half. See the <a href="../../positional-encoding/#rope">rotation derivation</a> rather than
+                    treating positional encoding as a learned table added to every token. <a href="#s2">[2]</a></p>
+                <p>The earlier GLM literature also uses “two-dimensional position” for an infilling position and a
+                    position within a generated span. That is not an image’s horizontal and vertical coordinates.
+                    The family report discusses that historical convention, while the released modern configurations
+                    must be checked for their actual rotary implementation. The visual coordinate system in
+                    <a href="#vision-position">Section 3</a> is a separate use of multiple axes.</p>
+                <p>GLM-4’s reported 128K and experimental 1M variants combine positional/context extension with
+                    training and alignment on long inputs. Changing a frequency base alone does not teach the model
+                    to follow an instruction spread across a large document. Nor does accepting one million tokens
+                    guarantee exact retrieval at every position. The
+                    <a href="../../positional-encoding/#long">long-context positional guide</a> explains why
+                    frequency scaling and the training distribution have to be considered together. <a
+                            href="#s1">[1]</a></p>
+                <h3>2.5 Tool use changes the sequence the decoder learns to produce</h3>
+                <p>All Tools does not introduce a separate attention mechanism for a browser or Python interpreter.
+                    The decoder emits a structured call, an external system executes it, and the result is appended
+                    to the conversation. The next forward pass conditions on that result. Training must teach both
+                    the call format and the decision to use it. A model can therefore improve substantially at agent
+                    tasks without changing the tensor operations inside its decoder block.</p>
+                <p>The 2025 GLM-4-0414 and GLM-Z1 releases are a useful bridge. The 32B base is trained on 15T tokens,
+                    and Z1 adds cold-start reasoning examples and expanded reinforcement learning. Rumination extends
+                    this into longer, search-assisted research. Their significance here is the training direction that
+                    leads into later general reasoning and agent models. <a href="#s2">[2]</a></p>
+
+                <h2 id="vision">3. GLM-4V to GLM-4.6V: turn visual structure into useful decoder input</h2>
+                <p>A vision-language model needs both visual features and a way for the language decoder to interpret
+                    them. A screenshot is not just a long string of words. Its layout, small labels, and spatial
+                    relationships matter. A video adds frame order and elapsed time. This branch develops those
+                    representations alongside the language backbone.</p>
+                <h3>3.1 GLM-4V is documented alongside CogVLM2, but does not copy its architecture wholesale</h3>
+                <p>The CogVLM2 report covers both its namesake models and GLM-4V. CogVLM2 uses visual experts,
+                    additional visual-specific parameters inside attention and feed-forward processing. GLM-4V
+                    instead uses text-image co-training of the GLM-4-9B backbone. Sharing a report and parts of a
+                    training recipe does not mean the models have identical modality-specific layers.
+                    <a href="#s3">[3]</a></p>
+                <p>This distinction matters when drawing an architecture diagram. An adapter that turns image
+                    features into decoder-width vectors is one component. A separate set of visual expert weights
+                    inside each decoder block is another. The later shared GLM-V report explicitly describes its
+                    encoder, MLP adapter, and decoder, so that report is the reference for the newer models rather
+                    than an assumption that the original CogVLM design survived unchanged.</p>
+                <h3>3.2 Three components, with different decoder sizes</h3>
+                <p>The current GLM-V report covers GLM-4.1V-Thinking, GLM-4.5V, and GLM-4.6V. It initializes a vision
+                    encoder from AIMv2-Huge, uses an MLP adapter to map visual features into language-model features,
+                    and places those visual tokens into the decoder’s input sequence. The 4.1V and 4.6V-Flash models
+                    use GLM-4-9B-0414 as the language base. The larger 4.5V and 4.6V use GLM-4.5-Air, bringing sparse
+                    expert processing into the language component. <a href="#s4">[4]</a></p>
+                <figure class="author-figure">
+                    <a href="https://arxiv.org/html/2507.01006v6#S2.F2" target="_blank" rel="noopener"><img
+                            src="https://arxiv.org/html/2507.01006v6/glm-4v-thinking.png"
+                            alt="GLM-V authors' shared architecture showing image and video inputs, a vision transformer, MLP projector, language decoder, and reasoning output"
+                            loading="lazy" decoding="async"></a>
+                    <figcaption>GLM-V report, Figure 2, by the GLM-V team. Read the image/video path into the vision
+                        encoder first, then follow its projected tokens into the language decoder. The decoder’s
+                        identity changes between the small and Air-based models.
+                        <a href="https://arxiv.org/html/2507.01006v6#S2.F2">Author figure and explanation</a>.
+                    </figcaption>
+                </figure>
+                <p>The adapter is not a second language model. It learns a feature conversion so the decoder can use
+                    encoder outputs alongside ordinary text embeddings. Once projected, a visual token can provide
+                    evidence for a later generated word through the decoder’s attention. The encoder’s bidirectional
+                    image processing and the decoder’s causal generation remain different operations.</p>
+                <h3 id="vision-position">3.3 Preserve spatial position on both sides of the adapter</h3>
+                <p>The vision encoder accepts varying resolutions and aspect ratios. Its patch grid therefore changes
+                    shape across inputs. The report combines two position mechanisms in that encoder: two-axis RoPE
+                    in visual self-attention and the retained learned absolute embedding table of the pretrained ViT.
+                    The table is sampled onto the new grid through bicubic interpolation.</p>
+                <div class="equation compact-equation">g<sub>norm</sub>(w,h) =
+                    2((w + ½)/W<sub>p</sub>, (h + ½)/H<sub>p</sub>) − 1<br>
+                    P<sub>adapted</sub>(w,h) = Bicubic(P<sub>original</sub>, g<sub>norm</sub>(w,h))
+                </div>
+                <p>Here W<sub>p</sub> and H<sub>p</sub> count patches, not pixels. The normalized coordinates map
+                    patch centers into a common continuous domain. Interpolation reuses the pretrained table for a
+                    different grid, while two-axis rotations make attention sensitive to horizontal and vertical
+                    offsets. Keeping the table and adding rotary structure are compatible choices.</p>
+                <p>The decoder has a separate problem. Flattening a two-dimensional image into a one-dimensional
+                    sequence would otherwise make a row boundary look like an ordinary adjacent-token step. The
+                    report extends decoder RoPE to three coordinates for multimodal input. A conceptual rotation can
+                    be written as independent channel groups for time, height, and width:</p>
+                <div class="equation compact-equation">R(p) =
+                    diag(R<sub>time</sub>(p<sub>time</sub>), R<sub>height</sub>(p<sub>height</sub>),
+                    R<sub>width</sub>(p<sub>width</sub>))<br>
+                    q̃<sup>T</sup>k̃ = q<sup>T</sup>R(p<sub>q</sub>)<sup>T</sup>R(p<sub>k</sub>)k
+                </div>
+                <p>This sketches the coordinate idea, not an assertion that every GLM-V checkpoint uses the same
+                    allocation of rotary channels. A horizontal displacement changes the width-related rotation
+                    without having to masquerade as an arbitrary offset in flattened text. The
+                    <a href="../../positional-encoding/#mrope">M-RoPE explanation and PyTorch example</a> show how
+                    multiple coordinates can control different frequency pairs. GLM’s vision-encoder position and
+                    its decoder position should still be treated as separate implementations.</p>
+                <h3>3.4 Video needs temporal compression and real timestamps</h3>
+                <p>The shared architecture replaces the encoder’s original image patch convolution with a 3D
+                    convolution. It spans time as well as space and downsamples the video’s temporal dimension by two.
+                    For a single image, the image is duplicated to fit this temporal input convention. That duplication
+                    is an interface accommodation, not two independent observations of the scene.</p>
+                <p>After each frame’s visual tokens, the input includes its timestamp encoded as a string. Frame
+                    index alone cannot distinguish two frames sampled a tenth of a second apart from frames sampled
+                    ten seconds apart. Explicit time strings communicate that real interval. They complement the
+                    structured position representation rather than replacing the encoder’s temporal processing.</p>
+                <p>Reducing the number of visual tokens helps both the decoder’s attention cost and its KV cache.
+                    Too much compression can erase small text or brief visual events, so preserving a native-shaped
+                    spatial representation and choosing a temporal sampling policy are capability decisions as well
+                    as memory decisions. More frames are not automatically more useful if they force the prompt to
+                    discard a relevant document page or a later tool result.</p>
+                <h3>3.5 Curriculum RL trains on questions that still provide a learning signal</h3>
+                <p>The GLM-V reasoning recipe combines multimodal pretraining, supervised reasoning examples, and
+                    Reinforcement Learning with Curriculum Sampling, or RLCS. Its advantage calculation compares
+                    several sampled responses to the same question. If their rewards are R<sub>1</sub> through
+                    R<sub>G</sub>, the basic group-relative signal is:</p>
+                <div class="equation compact-equation">Â<sub>i</sub> =
+                    (R<sub>i</sub> − mean(R<sub>1:G</sub>)) / (std(R<sub>1:G</sub>) + ε)
+                </div>
+                <p>A correct answer in a mixed-success group receives a positive relative signal. An incorrect one
+                    receives a negative signal. If every response receives the same reward, there is no difference
+                    for that policy update to exploit. A question solved every time is often too easy, while a
+                    question never solved can consume many rollouts without offering a better trajectory to prefer.</p>
+                <p>RLCS tracks task difficulty using success estimates and updates the sampling mixture as the model
+                    improves. It favors useful intermediate difficulty rather than selecting uniformly from a static
+                    collection. It also adjusts oversampling to compensate for groups discarded as uninformative.
+                    This concerns which experience trains the model, not which FFN experts execute during inference.</p>
+                <p>Rewards still need domain-specific verification. A recognized string, a visual bounding box, and
+                    an answer to a diagram-based mathematics problem are not checked the same way. Better task
+                    selection cannot repair a verifier that consistently rewards the wrong answer. The later
+                    <a href="#agent-training">language-agent RL section</a> shows how GLM also handles differences
+                    between the probabilities used to generate experience and those used to train on it.</p>
+                <p>The 4.6V update develops native multimodal tool calls, so tool arguments and returned observations
+                    can include visual content. That extends the sequence protocol used by the assistant. It is not
+                    evidence that the visual encoder has become the same component as the text decoder. Native
+                    multimodal pretraining of the separate GLM-5.3-Flash backbone is discussed in
+                    <a href="#flash">Section 8</a>.</p>
+
+                <h2 id="glm45">4. GLM-4.5: increase available capacity without running every parameter</h2>
+                <p>GLM-4.5 is the first MoE generation in its model report. The large model has 355B total and 32B
+                    active parameters, while Air has 106B total and 12B active. The main saving comes from replacing
+                    most dense FFNs with multiple smaller experts and selecting eight routed experts for each token.
+                    Attention still connects tokens, while the experts transform the features of a token after that
+                    read. <a href="#s5">[5]</a></p>
+                <h3>4.1 A deeper, narrower backbone</h3>
+                <p>The large model uses three dense layers followed by 89 MoE layers, for 92 backbone layers. Air
+                    uses one dense layer and 45 MoE layers. The large model’s hidden width is 5,120 and its routed
+                    experts have intermediate width 1,536. A narrower hidden vector reduces the size of many
+                    projections and communicated token representations, while more layers provide more sequential
+                    transformation steps. The report motivates the extra depth through its reasoning experiments.</p>
+                <p>Depth is not free. A generated token still travels through the layers in order, and each attention
+                    layer needs its own history. Increasing depth can therefore increase latency and cache storage
+                    even if the active parameter count looks modest. “32B active” describes a subset of weight use,
+                    not the complete cost of producing a token.</p>
+                <p>Both models use 96 query heads of width 128 and eight KV heads. Notice that 96 × 128 is larger
+                    than the 5,120-dimensional hidden vector of the large model. The query projection is allowed to
+                    expand the representation, so head width need not equal hidden width divided by the head count.
+                    Each KV head is shared by 12 query heads. GLM-4.5 applies partial RoPE and QK normalization,
+                    while the report’s architecture table explicitly lists no QK-Norm for Air.</p>
+                <p>QK normalization acts on projected queries and keys before their score is formed. It controls the
+                    scale entering the dot product, reducing the chance that a few large logits force softmax into an
+                    almost one-hot choice. That is different from RMS-normalizing the full hidden vector before its
+                    projections. GLM-5 later studies another way to control attention behavior through optimizer
+                    grouping. <a href="#muon-split">We return to that interaction below.</a></p>
+                <h3 id="routing">4.2 Select experts with a bias, combine their outputs with content scores</h3>
+                <p>For a normalized token representation x, the router produces one affinity score per expert. A
+                    sigmoid maps each score into a bounded positive value. A separate correction bias changes which
+                    experts enter Top-K. The original affinity, rather than that balancing bias, determines how much
+                    a selected expert contributes. A simplified single-group form is:</p>
+                <div class="equation compact-equation">s<sub>e</sub> = sigmoid(w<sub>e</sub><sup>T</sup>x)<br>
+                    E(x) = TopK<sub>8</sub>({s<sub>e</sub> + b<sub>e</sub>})<br>
+                    g<sub>e</sub> = c · s<sub>e</sub> / Σ<sub>j∈E(x)</sub>s<sub>j</sub><br>
+                    MoE(x) = FFN<sub>shared</sub>(x) + Σ<sub>e∈E(x)</sub>g<sub>e</sub>FFN<sub>e</sub>(x)
+                </div>
+                <p>The shared expert runs for every token. Routed experts are selected from 160 in GLM-4.5 and 128
+                    in Air, with eight activated in either case. c is an output scaling factor. The
+                    <a href="../deepseek/#moe-routing">DeepSeekMoE explanation</a> develops the same separation
+                    between shared computation and input-dependent specialist computation.</p>
+                <p>Why add b? If a few experts receive most tokens, their devices become busy while others wait.
+                    Dropping overflow tokens loses useful computation, and slowing every worker to the busiest one
+                    wastes the capacity MoE was intended to provide. A balancing controller can lower the bias of an
+                    overloaded expert and raise the bias of an underused one. Schematically, with n<sub>e</sub> its
+                    recent token count and n̄ the target:</p>
+                <div class="equation compact-equation">b<sub>e</sub> ← b<sub>e</sub> +
+                    η · sign(n̄ − n<sub>e</sub>)
+                </div>
+                <p>The bias modifies the selection threshold. It is not an extra value vector or part of the FFN’s
+                    transformation. For a toy router selecting two experts, affinities [0.8, 0.7, 0.6] initially
+                    select the first two. A negative bias on the overloaded first expert can make the second and
+                    third win. Their output weights are still derived from 0.7 and 0.6, preserving the distinction
+                    between balancing traffic and estimating relevance.</p>
+                <div class="callout"><strong>“Loss-free” has a specific scope.</strong> GLM-4.5 uses bias-based
+                    balancing, but its recipe also retains a small sequence-level balancing loss. The report gives
+                    that loss a weight of 0.0001 and freezes bias updates after the first 15T tokens. Describing the
+                    model as having no balancing loss anywhere would be inaccurate. <a href="#s5">[5]</a></div>
+                <h3>4.3 Train the base, then expose it to the contexts agents actually use</h3>
+                <p>The model’s 23T-token base-training recipe includes a progression from general pretraining into
+                    mid-training on repositories, synthetic reasoning, long documents, and agent trajectories. Context
+                    length grows from 4K to 32K and then 128K. Concatenating related files teaches cross-file
+                    dependencies, while including issues, patches, and reasoning traces makes the training inputs
+                    closer to later software and tool workflows.</p>
+                <p>This is distinct from adding a longer position table at deployment. The weights are trained on
+                    the relationships and distances the model will need to use. As context grows, the recipe also
+                    changes RoPE’s base from 10,000 to 1,000,000. That changes the range of rotation rates rather
+                    than storing a new embedding for every possible position. The
+                    <a href="../../positional-encoding/#long">context-extension explanation</a> covers the
+                    corresponding frequency trade-off.</p>
+                <h3>4.4 Muon changes the direction and scale of matrix updates</h3>
+                <p>GLM-4.5 uses Muon for most matrix parameters. It builds a momentum matrix from gradients and
+                    transforms it before updating the weights. To understand the transformation, write a momentum
+                    matrix as M = UΣV<sup>T</sup>. Σ contains its singular values, which measure the strength of
+                    different coordinated update directions. The idealized transformation removes those unequal
+                    magnitudes:</p>
+                <div class="equation compact-equation">M = UΣV<sup>T</sup><br>
+                    Orth(M) = UV<sup>T</sup><br>W ← (1 − ηλ)W − η · scale(W) · Orth(M)
+                </div>
+                <p>This is a description of the <em>update</em>, not a requirement that the learned weight matrix W
+                    itself become orthogonal. The transformation keeps coordinated matrix directions from differing
+                    only according to their current singular-value magnitudes. Weight decay and shape-dependent
+                    scaling still matter. Muon also does not make sense as the same matrix operation on a scalar bias
+                    or a normalization vector.</p>
+                <p>Computing a full singular-value decomposition for every large matrix would be expensive. The
+                    training implementation uses Newton–Schulz iterations, which approximate the transformation with
+                    matrix multiplications. GLM-4.5 reports five iterations, momentum 0.95, and an update RMS target
+                    of 0.2. The <a href="../kimi/#muon">Kimi optimizer explanation</a> gives a fuller account of
+                    those operations. The consequential GLM-specific change arrives in
+                    <a href="#muon-split">Muon Split</a>, where the unit of that matrix operation changes.</p>
+                <h3>4.5 Specialist training models are different from MoE experts</h3>
+                <p>The post-training recipe first develops models specializing in reasoning, agent tasks, and general
+                    conversation, then distills their behavior into one assistant. These are entire trained models,
+                    not the small routed FFNs selected inside one MoE layer. Mixing up those two meanings of “expert”
+                    would confuse a training pipeline with an inference architecture.</p>
+                <p>The unified model sees both extended reasoning and direct responses. It learns when a deliberative
+                    response is useful instead of adding a second independent decoder for “thinking mode.” The report
+                    also adds an MoE-based multi-token prediction layer. That auxiliary training path will later
+                    become important for drafting several candidate tokens before the full model verifies them.</p>
+                <p>GLM-4.6 extends the reported context from 128K to 200K and improves agent/reasoning training.
+                    GLM-4.7 develops preserved thinking and per-turn control alongside reasoning between tool calls.
+                    Those are meaningful behavior and context changes, but their announcements alone do not establish
+                    a completely different FFN or attention backbone. <a href="#s6">[6]</a></p>
+
+                <h2 id="glm5">5. GLM-5: make attention compression work with the optimizer</h2>
+                <p>GLM-5 scales the reported MoE model to 744B total and 40B active parameters. Its released
+                    configuration has 256 routed experts, eight selected per token, and one shared expert. The more
+                    important attention change is from grouped KV heads to MLA, followed by DSA adaptation. The report
+                    also shows that an optimizer decision can determine whether that architectural substitution
+                    preserves quality. <a href="#s7">[7]</a></p>
+                <h3>5.1 MLA stores a shared latent, rather than separate full keys and values</h3>
+                <p>In GQA, each token contributes several key and value vectors to every layer’s cache. MLA first
+                    projects that token into a smaller latent c<sup>KV</sup>. Each head has learned projections that
+                    interpret the same latent as its own content key and value:</p>
+                <div class="equation compact-equation">c<sub>j</sub><sup>KV</sup> = W<sup>DKV</sup>x<sub>j</sub><br>
+                    k<sub>j,h</sub><sup>C</sup> = W<sub>h</sub><sup>UK</sup>c<sub>j</sub><sup>KV</sup>, &nbsp;
+                    v<sub>j,h</sub> = W<sub>h</sub><sup>UV</sup>c<sub>j</sub><sup>KV</sup><br>
+                    q<sub>t,h</sub><sup>T</sup>k<sub>j,h</sub> =
+                    (q<sub>t,h</sub><sup>C</sup>)<sup>T</sup>W<sub>h</sub><sup>UK</sup>c<sub>j</sub><sup>KV</sup>
+                    + (q<sub>t,h</sub><sup>R</sup>)<sup>T</sup>k<sub>j</sub><sup>R</sup></div>
+                <p>C denotes content and R the rotary component. The content latent is shared by all heads, while
+                    the small rotary key carries position separately. This separation avoids applying a different
+                    position-dependent rotation inside the cached content projection. See the
+                    <a href="../../attention/#mla">MLA explanation</a> for the full derivation.</p>
+                <p>The released GLM-5 configuration uses a 512-dimensional KV latent and a 64-dimensional rotary key.
+                    One token therefore requires 576 main-cache numbers per layer, before indexer state or storage
+                    precision is considered. For comparison, an eight-KV-head GQA layer with 128-dimensional keys and
+                    values stores 2 × 8 × 128 = 2,048 numbers. This compares an individual attention layer, not the
+                    entire two models with their different layer stacks.</p>
+                <p>The reconstructed query/key head has 256 channels, split into 192 content channels and 64 rotary
+                    channels, and the value head has width 256. The configuration uses 64 query heads. These dimensions
+                    explain the name MLA-256 in the report. They do not mean that the stored latent has width 256.</p>
+                <h3>5.2 A smaller cache can still require substantial decode computation</h3>
+                <p>During prefill, many tokens can be processed together and reconstructed head representations are
+                    convenient for matrix multiplication. During decoding, reconstructing every historical key would
+                    waste the compression. Instead, the key up-projection can be moved onto the query:</p>
+                <div class="equation compact-equation">q<sup>T</sup>(W<sup>UK</sup>c)
+                    = ((W<sup>UK</sup>)<sup>T</sup>q)<sup>T</sup>c
+                </div>
+                <p>The same principle lets the value/output projections operate after a weighted latent read. This
+                    operation is often called projection absorption. Its saving is that cached c remains compact.
+                    Its cost is that the absorbed content query now compares against a 512-dimensional latent, plus
+                    the 64-dimensional position part. That is a wider dot product than the 128-dimensional score in
+                    the GQA comparison, even though the stored cache is smaller.</p>
+                <p>GLM-5 reduces the head count and increases reconstructed head width relative to the comparison
+                    recipe. The report evaluates this as a way to lower decode work while retaining a comparable
+                    training budget. The best attention shape depends on the hardware’s ratio of arithmetic to memory
+                    bandwidth. A configuration chosen for an H800 is not automatically optimal for another
+                    accelerator.</p>
+                <h3 id="muon-split">5.3 Muon Split changes which heads share an update transformation</h3>
+                <p>The team first found that replacing GQA with ordinary MLA under its Muon recipe lost quality.
+                    Merely choosing a smaller cache was insufficient. A projection such as W<sup>UK</sup> stacks the
+                    key projections of many heads into one large matrix. Applying one Muon transformation to its
+                    momentum jointly treats all those heads as one coordinated update space.</p>
+                <p>Muon Split partitions that momentum into the actual attention-head blocks <em>before</em> the
+                    transformation. Each block is normalized and orthogonalized independently, then the updates are
+                    assembled back into the original projection shape. In an output-by-input convention:</p>
+                <div class="equation compact-equation">M = [M<sub>1</sub>; M<sub>2</sub>; …; M<sub>H</sub>]<br>
+                    whole-matrix update: ΔW ∝ Orth(M)<br>
+                    head-wise update: ΔW ∝ [s<sub>1</sub>Orth(M<sub>1</sub>); …;
+                    s<sub>H</sub>Orth(M<sub>H</sub>)]
+                </div>
+                <p>The semicolons in the matrix notation mean stacking head blocks, not summing them. The scale
+                    factors represent the optimizer’s update scaling. In general, transforming a stacked matrix is
+                    not the same as transforming each constituent and stacking afterward. Splitting the result after
+                    a whole-matrix transformation would therefore fail to implement the change.</p>
+                <figure class="concept-figure">
+                    <div class="head-comparison">
+                        <div><b>One joint transformation</b>
+                            <div class="tensor-row"><span>head 1</span><span>head 2</span><span>head 3</span></div>
+                            <p>Normalize and transform the complete stacked momentum. Its singular directions can span
+                                several heads.</p></div>
+                        <div><b>One transformation per head</b>
+                            <div class="tensor-row split"><span>head 1</span><span>head 2</span><span>head 3</span>
+                            </div>
+                            <p>Transform each head’s momentum separately, then restore the projection’s original shape.
+                                Heads no longer share that joint singular-value normalization.</p></div>
+                    </div>
+                    <figcaption>Conceptual illustration of Muon Split, not an author figure. It changes the optimizer’s
+                        matrix grouping without adding inference-time heads or extra forward layers.
+                    </figcaption>
+                </figure>
+                <p>For a simpler analogy, imagine two scalar blocks with gradient magnitudes 100 and 1. One global
+                    norm preserves their 100:1 ratio, while normalizing them separately would give two unit-magnitude
+                    directions. Actual Muon works on matrix singular directions rather than this scalar example,
+                    but the example shows why the boundary of a normalization operation matters.</p>
+                <p>The GLM-5 report applies this split to the multi-head query, key, and value up-projections. Its
+                    ablations show MLA recovering the GQA baseline under the modified recipe, and report stable
+                    attention-logit scales without a clipping strategy. This is a different approach from
+                    <a href="../kimi/#muonclip">K2’s explicit QK-clip</a>. The lesson is that optimizer grouping and
+                    attention factorization are coupled design choices, not interchangeable training details.</p>
+                <h3 id="dsa">5.4 DSA decides which of those latent entries to read</h3>
+                <p>MLA reduces the bytes associated with one historical token. It still permits reading every token.
+                    DSA adds a smaller search path, the lightning indexer, that produces a relevance score for earlier
+                    positions. Main attention reads only the selected latent entries. A representative score and read
+                    are:</p>
+                <div class="equation compact-equation">I<sub>t,j</sub> = Σ<sub>h</sub>w<sub>t,h</sub> ·
+                    ReLU((q<sub>t,h</sub><sup>I</sup>)<sup>T</sup>k<sub>j</sub><sup>I</sup>)<br>
+                    J<sub>t</sub> = TopK<sub>k</sub>({I<sub>t,j</sub> : j ≤ t})<br>
+                    o<sub>t,h</sub> = Σ<sub>j∈J<sub>t</sub></sub>
+                    softmax<sub>j∈J<sub>t</sub></sub>(q<sub>t,h</sub><sup>T</sup>k<sub>j,h</sub> / √d)v<sub>j,h</sub>
+                </div>
+                <p>The I superscript identifies indexer vectors, not the full attention vectors. The small score
+                    selects positions, then the ordinary head scores determine weights among those positions. GLM-5’s
+                    released configuration lists 32 indexer query heads of width 128 and k = 2,048. DSA is adopted
+                    from DeepSeek, with the mechanism and its reference code covered in the
+                    <a href="../../attention/#dsa">attention guide</a>.</p>
+                <p>GLM-5 introduces DSA after the base’s mid-training, using an indexer warm-up and then sparse
+                    adaptation. The report gives 1,000 warm-up steps and 20B sparse-adaptation tokens. The indexer
+                    learns a proxy for useful attention, rather than expecting gradients to pass directly through the
+                    hard Top-K choice. This continued-training path avoids rebuilding the entire base from scratch.</p>
+                <p>For sequence length T, selecting k entries makes core prefill attention roughly O(Tk) instead of
+                    O(T²), at fixed head dimensions. But searching all positions with the indexer still scales as
+                    O(T²), and historical latent entries remain stored. Sparse reads are neither a fixed-size memory
+                    nor proof that total attention cost has become linear. That remaining search cost motivates
+                    <a href="#indexshare">IndexShare</a>.</p>
+                <h3>5.5 Shared multi-token prediction trains the drafter it will actually reuse</h3>
+                <p>A normal language-model head predicts the next token. An auxiliary multi-token prediction, or MTP,
+                    path learns to predict several future tokens using additional hidden-state transitions. During
+                    training those transitions receive known future tokens. At inference they can draft candidate
+                    tokens cheaply, while the full target model verifies them.</p>
+                <div class="equation compact-equation">h<sup>(r)</sup> =
+                    F<sub>MTP</sub>(h<sup>(r−1)</sup>, Embed(x<sub>t+r</sub>))<br>
+                    ℒ<sub>MTP</sub> = −Σ<sub>r=1</sub><sup>R</sup>λ<sub>r</sub>
+                    log p<sub>r</sub>(x<sub>t+r+1</sub> | h<sup>(r)</sup>)
+                </div>
+                <p>This notation sketches the training dependency, not a full implementation of the MTP block’s
+                    normalizations and fusion. GLM-5 trains three prediction steps with the same MTP parameters.
+                    Reusing parameters avoids storing an independent large drafting layer for every depth and reduces
+                    the discrepancy between a once-trained drafter and its repeated use at inference.</p>
+                <p>The drafted tokens are proposals, not unchecked output. Their acceptance depends on the target
+                    model and the chosen verification algorithm. A longer accepted draft amortizes target-model
+                    overhead, but drafting work, cache movement, and rejected tokens can offset that saving. GLM-5.2
+                    later changes what each drafting step can read, not just whether its weights are shared.</p>
+
+                <h2 id="agent-training">6. GLM-5 training: learn from a trajectory without corrupting the update</h2>
+                <p>The backbone determines the cost and capacity of one forward pass. Agent training determines
+                    whether a sequence of those passes produces useful actions. A trajectory can contain reasoning,
+                    a tool call, a returned result, another call, and a final answer. GLM-5 trains on reasoning,
+                    agentic, and general tasks, then distills earlier capabilities into the final policy. Its slime
+                    framework connects rollout generation with the learner. <a href="#s7">[7]</a></p>
+                <h3>6.1 Reward completed tasks, update the model-generated tokens</h3>
+                <p>If y is a sampled trajectory for prompt x, a task evaluator supplies a reward R(x,y), such as
+                    whether a software task passes its tests. The conceptual objective is expected reward:</p>
+                <div class="equation compact-equation">J(θ) = E<sub>x, y∼πθ(·|x)</sub>[R(x,y)]<br>
+                    ∇J ≈ mean<sub>i</sub>[Â<sub>i</sub> Σ<sub>t∈model tokens</sub>
+                    ∇ log π<sub>θ</sub>(y<sub>i,t</sub> | x,y<sub>i,&lt;t</sub>)]
+                </div>
+                <p>The second line illustrates why a relative reward can train a model. Â weights the log-probability
+                    gradient of its sampled actions. Averaging centered rewards alone would sum to zero, so the
+                    action-probability term is essential. Environment output is part of the next action’s context,
+                    but is not a token the model should be trained to have generated.</p>
+                <p>This distinction matters for a tool result containing an error message. The model should learn to
+                    respond usefully to that message, rather than increase the probability that it writes the error
+                    message itself. The training loss masks environment tokens while retaining their content in the
+                    input sequence.</p>
+                <h3>6.2 Reasoning RL corrects a training-versus-sampling mismatch</h3>
+                <p>The reasoning stage builds on GRPO with IcePop-style filtering. There are two probability ratios,
+                    answering different questions. r compares the learner after an update with its old training
+                    policy. ρ compares the old training policy with the inference engine that actually sampled the
+                    token. Different numerical kernels or inference precision can make the latter differ even when
+                    the nominal model weights match.</p>
+                <div class="equation compact-equation">r<sub>i,t</sub> =
+                    π<sub>θ</sub><sup>train</sup>(y<sub>i,t</sub>|s<sub>i,t</sub>) /
+                    π<sub>old</sub><sup>train</sup>(y<sub>i,t</sub>|s<sub>i,t</sub>)<br>
+                    ρ<sub>i,t</sub> = π<sub>old</sub><sup>train</sup>(y<sub>i,t</sub>|s<sub>i,t</sub>) /
+                    π<sub>old</sub><sup>infer</sup>(y<sub>i,t</sub>|s<sub>i,t</sub>)<br>
+                    w(ρ) = ρ · 𝟙[1/β ≤ ρ ≤ β]<br>
+                    ℒ = −mean<sub>i,t</sub> w(ρ<sub>i,t</sub>) ·
+                    min(r<sub>i,t</sub>Â<sub>i</sub>,
+                    clip(r<sub>i,t</sub>,1−ε<sub>low</sub>,1+ε<sub>high</sub>)Â<sub>i</sub>)
+                </div>
+                <p>s denotes the prompt and preceding tokens. The mean abbreviates the report’s group averaging and
+                    per-response token normalization. The indicator 𝟙 is one when its condition holds and zero
+                    otherwise. Moderate sampling mismatch is reweighted, while excessively mismatched tokens are
+                    excluded. Separately, the clipped policy-ratio term limits the incentive to move too far in one
+                    update. The report removes the KL regularization term from this reasoning-RL objective.</p>
+                <p>Filtering here is not the same as shortening the text at inference. It decides which sampled
+                    tokens are trusted as learning evidence. Increasing the clipping window can retain more data but
+                    also admit larger mismatch. An apparent improvement in rollout throughput can therefore harm
+                    training if the faster inference path produces experience that the learner cannot use reliably.</p>
+                <h3>6.3 Sparse selection itself must be consistent</h3>
+                <p>DSA adds another source of mismatch: two engines may choose different Top-K entries for the same
+                    query, especially around ties or numerically close scores. The final token then conditions on a
+                    different effective context. Replaying every token’s complete selection would require storing and
+                    communicating thousands of indices per position.</p>
+                <p>GLM-5 instead reports using a consistent Top-K path and freezing the indexer during RL by default.
+                    Its experiments found that unstable selection could rapidly damage RL. The report’s successful
+                    operator choice belongs to its tested environment, rather than a universal claim that every call
+                    to a particular library operator is deterministic on all hardware. The practical requirement is
+                    matching selections between the actual rollout and training implementations.</p>
+                <h3>6.4 Long-running actors need a different probability comparison</h3>
+                <p>A search or coding rollout can take much longer than one learner update. Waiting for the slowest
+                    trajectory before every update leaves devices idle. Asynchronous execution lets actors generate
+                    experience while the learner continues training, but that experience can come from an older model
+                    version or several versions within one long task.</p>
+                <p>For this agent setting, GLM-5 uses the token log-probabilities recorded during rollout directly.
+                    It does not require re-running an archived old policy for every token. Its double-sided rule is:</p>
+                <div class="equation compact-equation">r<sub>t</sub> =
+                    exp(log π<sub>θ</sub>(a<sub>t</sub>|s<sub>t</sub>) − log
+                    π<sub>rollout</sub>(a<sub>t</sub>|s<sub>t</sub>))<br>
+                    f(r<sub>t</sub>) = r<sub>t</sub> ·
+                    𝟙[1−ε<sub>l</sub> &lt; r<sub>t</sub> &lt; 1+ε<sub>h</sub>]
+                </div>
+                <p>The ratio weights a token while it remains inside the allowed interval. Outside it, the token is
+                    masked from the learning signal rather than merely capping its ratio as in a PPO surrogate. This
+                    is distinct from the two-ratio reasoning formulation above. Extremely stale or noisy trajectories
+                    can also be rejected using their recorded model versions.</p>
+                <p>A token-in-token-out gateway preserves the exact generated IDs and metadata. Converting an action
+                    to text and then tokenizing it again can change whitespace, special tokens, or boundaries, leaving
+                    the reward and probability attached to the wrong action. Exact IDs keep the learner’s sequence
+                    aligned with what the actor actually sampled.</p>
+                <h3>6.5 Systems and distillation complete the learning loop</h3>
+                <p>slime coordinates task environments, rollout workers, inference engines, and the learner. Separating
+                    prompt prefill from decoding prevents a large new tool history from interrupting ongoing token
+                    generation on the same resources. Request routing can also preserve KV-cache locality. These are
+                    scheduling decisions around the model, not replacements for its MoE router.</p>
+                <p>Finally, sequential training can improve agent behavior while weakening a previous reasoning or
+                    writing skill. On-policy cross-stage distillation has the student generate responses on its own
+                    current prefixes, then asks earlier specialist checkpoints for token distributions on those same
+                    prefixes. A conceptual distillation term is:</p>
+                <div class="equation compact-equation">ℒ<sub>distill</sub> =
+                    E<sub>prefix∼student</sub>[KL(p<sub>teacher</sub>(·|prefix) ∥ p<sub>student</sub>(·|prefix))]
+                </div>
+                <p>The relevant detail is the shared prefix, not a claim that every implementation uses this exact
+                    KL direction or loss weighting. The teacher supervises states the student actually visits. That
+                    helps recover earlier skills without pretending that each new RL objective automatically preserves
+                    all prior behavior.</p>
+
+                <h2 id="glm52">7. GLM-5.2: stop repeating the same retrieval search</h2>
+                <p>A million-token context makes even a lightweight indexer expensive. GLM-5.2 introduces IndexShare
+                    across attention layers and changes MTP’s cache use. It retains the large MoE/MLA/DSA family,
+                    while making some of its repeated work reusable. The associated IndexCache paper is the supporting
+                    architecture study, and the official GLM-5.2 disclosure documents the deployed choices.
+                    <a href="#s8">[8]</a> <a href="#s9">[9]</a></p>
+                <h3 id="indexshare">7.1 Share positions, but still compute each layer’s attention</h3>
+                <p>In ordinary DSA, each layer scores past positions and computes its own Top-K set. IndexShare
+                    groups layers so one retained indexer serves several successive attention layers. In the main
+                    pattern used by GLM-5.2, one selection serves four layers. Each of those layers still forms its own
+                    query and its own token representations.</p>
+                <figure class="author-figure">
+                    <a href="https://huggingface.co/blog/zai-org/glm-52-blog#architecture-for-1m-context"
+                       target="_blank" rel="noopener"><img
+                            src="https://cdn-uploads.huggingface.co/production/uploads/67066ea38a79951d7b8d4195/beSnOOqWL0KuCMJX7vHi9.webp"
+                            alt="Z.ai's GLM-5.2 architecture diagram illustrating IndexShare and reuse of sparse-attention selections"
+                            loading="lazy" decoding="async"></a>
+                    <figcaption>GLM-5.2 architecture illustration from Z.ai’s official technical post. Follow the
+                        shared selection separately from each attention layer’s own main computation.
+                        <a href="https://huggingface.co/blog/zai-org/glm-52-blog#architecture-for-1m-context">Author
+                            source</a>.
+                    </figcaption>
+                </figure>
+                <div class="equation compact-equation">J<sub>t</sub><sup>(l)</sup> =
+                    J<sub>t</sub><sup>(anchor(l))</sup><br>
+                    o<sub>t</sub><sup>(l)</sup> =
+                    Attn(q<sub>t</sub><sup>(l)</sup>, K<sup>(l)</sup>[J<sub>t</sub>], V<sup>(l)</sup>[J<sub>t</sub>])
+                </div>
+                <p>The anchor is the preceding layer that ran the indexer. If its shortlist contains a definition
+                    near position 500 and a function near position 80,000, the next layer can read those same positions
+                    with different scores and different layer-specific values. Reusing the indices does not reuse the
+                    attention output, and does not make K and V interchangeable between backbone layers.</p>
+                <figure class="concept-figure">
+                    <div class="index-stack">
+                        <div class="index-full"><b>FULL</b><span>Search history → select J →
+                        attention using this layer’s KV.</span></div>
+                        <div><b>SHARED</b><span>Reuse J → attention using the next layer’s own KV.</span></div>
+                        <div><b>SHARED</b><span>Reuse J → recompute scores and output in this layer.</span></div>
+                        <div><b>SHARED</b><span>Reuse J → another independent main attention read.</span></div>
+                    </div>
+                    <figcaption>One conceptual four-layer group. “Full” means a full indexer search, while its main
+                        attention remains sparse. The released configuration also retains extra early full indexers.
+                    </figcaption>
+                </figure>
+                <p>For N layers, a rough prefill cost model changes from
+                    N(C<sub>index</sub>T² + C<sub>read</sub>Tk) to
+                    (N/4)C<sub>index</sub>T² + NC<sub>read</sub>Tk. The main reads still happen N times. The
+                    remaining searches are still quadratic in T. This is a reduction in repeated indexer work, not
+                    a fourfold guaranteed end-to-end speedup or an elimination of the main KV cache.</p>
+                <h3>7.2 Why simply removing three out of four indexers can lose quality</h3>
+                <p>Adjacent layers often select similar tokens, but they are not identical functions. A layer that
+                    retrieves an important exception or resolves a reference can be unusually sensitive to losing its
+                    own search. IndexCache studies two ways to accommodate that variation.</p>
+                <p>Its training-free method starts with all indexers intact, tentatively removes one, and measures
+                    language-model loss on fixed calibration data. It commits the least damaging removal and repeats.
+                    Keeping the calibration batches fixed helps distinguish the effect of changing a layer from
+                    noise caused by changing the data. This produces a searched pattern rather than assuming every
+                    uniformly spaced layer is equally expendable.</p>
+                <p>The training-aware method instead teaches each retained indexer to serve the attention layers
+                    that will share it. If p<sub>l</sub> is an attention-derived target distribution for layer l and
+                    q<sub>a</sub> is the anchor indexer’s distribution, it averages their distillation losses:</p>
+                <div class="equation compact-equation">ℒ<sub>index</sub> =
+                    (1/m)Σ<sub>l∈group</sub>KL(p<sub>l</sub> ∥ q<sub>a</sub>)<br>
+                    p̄ = (1/m)Σ<sub>l∈group</sub>p<sub>l</sub><br>
+                    ∇<sub>q<sub>a</sub></sub>ℒ<sub>index</sub> =
+                    ∇<sub>q<sub>a</sub></sub>KL(p̄ ∥ q<sub>a</sub>)
+                </div>
+                <p>With the targets held fixed, this has the same indexer gradient as matching their average
+                    distribution. The retained indexer learns a shortlist useful to the group, rather than only its
+                    original layer. It is not asked to make the layers’ final attention weights equal. That is why
+                    training with sharing can make a regular pattern work better than deleting indexers from a model
+                    trained without sharing.</p>
+                <p>GLM-5.2 introduces sharing during mid-training at 128K context. Its released configuration confirms
+                    the four-layer frequency and a small prefix of additional full indexers. The paper’s Full/Shared
+                    terminology describes indexer execution, not dense versus sparse main attention. The related
+                    <a href="../../attention/#csa2">CSA2 explanation</a> provides a useful comparison, but its
+                    compressed cache and layer modes are not automatically GLM’s implementation.</p>
+                <p>The IndexCache study’s main experiments adapt the compact 30B/3B-active GLM-4.7-Flash into a DSA
+                    model, with additional production-scale GLM-5 experiments. Its speedups should be read with those
+                    model, hardware, and retention settings attached. They are evidence for the mechanism, not a
+                    universal latency promise for every GLM-5.2 deployment.</p>
+                <h3>7.3 MTP shares both selected positions and target-derived cached states</h3>
+                <p>Repeated drafting has a different mismatch. The first MTP step reads a history produced by the
+                    full target model. At a later step, a naive implementation mixes that verified history with a new
+                    cached entry produced by the drafter itself. Training on target-derived hidden states everywhere
+                    does not reproduce that inference condition.</p>
+                <figure class="author-figure">
+                    <a href="https://huggingface.co/blog/zai-org/glm-52-blog#mtp-with-indexshare-and-kvshare"
+                       target="_blank" rel="noopener"><img
+                            src="https://cdn-uploads.huggingface.co/production/uploads/67066ea38a79951d7b8d4195/7tRY5CRMpDyjeI7YxZBMo.webp"
+                            alt="Z.ai's GLM-5.2 MTP diagram comparing repeated drafting with IndexShare and KVShare of target-model history"
+                            loading="lazy" decoding="async"></a>
+                    <figcaption>Author illustration of MTP IndexShare and KVShare. The distinction is where the cached
+                        representations came from, not simply whether the token IDs are available.
+                        <a href="https://huggingface.co/blog/zai-org/glm-52-blog#mtp-with-indexshare-and-kvshare">Official
+                            explanation</a>.
+                    </figcaption>
+                </figure>
+                <p>GLM-5.2 makes later drafting steps reuse the first step’s Top-K indices and KV history. That
+                    history contains target-derived representations. For the post’s h<sub>5</sub> example, the
+                    attention read uses kv<sub>1:4</sub> instead of adding a drafter-generated kv<sub>5</sub> to the
+                    mixture. The latest candidate token can still enter through the MTP transition’s input. It simply
+                    does not create an extra self-attention cache entry on this reused path.</p>
+                <p>The training setup follows the same reuse. MTP parameters are shared across steps, and the recipe
+                    also changes speculative verification and adds an end-to-end total-variation training loss.
+                    Total variation measures distribution mismatch, ½Σ<sub>v</sub>|p(v) − q(v)|. Bringing draft
+                    and target probabilities closer can improve acceptance, but actual benefit still depends on the
+                    verification algorithm and the extra drafting cost.</p>
+                <p>In the disclosed seven-step coding ablation, acceptance length goes from 4.56 to 5.10 with
+                    IndexShare and KVShare, then to 5.29 with rejection sampling and 5.47 with the final loss. The
+                    reported roughly 20% gain belongs to the complete recipe, not IndexShare alone.</p>
+                <h3>7.4 Compacted trajectories motivate a critic instead of a group-relative baseline</h3>
+                <p>A long agent task may outgrow its context. Compaction replaces older detailed history with a
+                    shorter representation and continues the task. One original rollout can then produce multiple
+                    trainable sub-trajectories of very different lengths. Another rollout for the same prompt may
+                    compact at different times and produce a different number of pieces.</p>
+                <p>GLM-5.2’s long-horizon recipe therefore switches to critic-based PPO. A learned critic V estimates
+                    expected future reward from each state. Instead of needing a comparable group of completed
+                    responses, it can estimate an advantage along one rollout. A standard way to understand that
+                    calculation is the temporal-difference residual:</p>
+                <div class="equation compact-equation">δ<sub>t</sub> = r<sub>t</sub> +
+                    γV(s<sub>t+1</sub>) − V(s<sub>t</sub>)<br>
+                    Â<sub>t</sub> ≈ Σ<sub>j≥0</sub>(γλ)<sup>j</sup>δ<sub>t+j</sub></div>
+                <p>This is the conventional critic/advantage construction illustrating the role of V, not a claim
+                    that the post discloses GLM’s exact γ and λ settings. A result better than the critic predicted
+                    provides a positive signal. The disclosed token-level loss accommodates variable-length compacted
+                    segments without requiring equal numbers of traces per prompt.</p>
+                <p>The system also monitors tool calls to protect the reward from shortcuts that reveal evaluation
+                    answers instead of solving the task. Its online guard can block a disallowed call while letting
+                    the rollout continue, preserving later useful learning evidence. Together with broader environments
+                    and distillation through slime, this changes how the model learns to sustain a long task, beyond
+                    merely allowing a larger input buffer.</p>
+                <h3>7.5 GLM-5.3 improves the trained policy on that base</h3>
+                <p>The official GLM-5.3 card explicitly states that it uses the same base as GLM-5.2 and attributes
+                    its gains to post-training. The architecture explanation therefore carries forward the base’s
+                    attention, MoE, and sharing mechanisms. A stronger coding or long-horizon result does not require
+                    inventing another kind of transformer layer. <a href="#s9">[9]</a></p>
+
+                <h2 id="flash">8. GLM-5.3-Flash: most layers update memory, a few retrieve tokens</h2>
+                <p>Flash starts from a newly trained native multimodal base with 320B total and 18B active parameters,
+                    rather than compressing the same GLM-5.3 policy into a smaller file. Its official release describes
+                    hybrid linear/sparse attention, IndexPool, and manifold-constrained hyper-connections. The released
+                    configuration and implementation expose the layer pattern and the exact distinctions that a short
+                    announcement cannot explain. <a href="#s10">[10]</a> <a href="#s11">[11]</a></p>
+                <h3>8.1 The released stack has 34 KDA layers and 11 sparse-attention layers</h3>
+                <p>The language backbone has 45 layers. Its main pattern repeats three KDA layers followed by one DSA
+                    layer, with a final KDA layer after the last complete group. KDA is Kimi Delta Attention, the
+                    recurrent memory mechanism introduced in the Kimi research branch. DSA retains a path to earlier
+                    individual token representations. They solve different parts of the same context problem.</p>
+                <figure class="concept-figure">
+                    <div class="block-flow">
+                        <div><b>KDA</b><span>Decay and correct a fixed matrix state.</span></div>
+                        <div><b>KDA</b><span>Transform the sequence through another learned memory.</span></div>
+                        <div><b>KDA</b><span>Carry ordered history without adding a token cache entry.</span></div>
+                        <div><b>DSA</b><span>Retrieve selected original token entries from a growing cache.</span></div>
+                    </div>
+                    <figcaption>Conceptual token-mixing pattern from the released configuration. Repeat this group
+                        eleven times, then add one KDA layer. Feed-forward processing and residual connections surround
+                        these token mixers, rather than appearing only after a complete four-layer group.
+                    </figcaption>
+                </figure>
+                <p>The first three layers use dense FFNs. Subsequent layers use MoE, with 288 routed experts,
+                    eight selected per token, and a shared expert. Thus “KDA layer” identifies its token-mixing path,
+                    not a claim that the entire layer is a tiny recurrence with no feed-forward computation. The
+                    hidden width is 4,096. Architecture labels need both the token mixer and the FFN type.</p>
+                <h3>8.2 A corrective state update preserves some associations and revises others</h3>
+                <p>For one KDA head, the state S is a key-by-value matrix. Each token first scales its rows with
+                    retention vector α. It then checks what the decayed state predicts for the current key, and
+                    writes the difference from the current value:</p>
+                <div class="equation compact-equation">S̃<sub>t−1</sub> = Diag(α<sub>t</sub>)S<sub>t−1</sub><br>
+                    e<sub>t</sub> = v<sub>t</sub> − S̃<sub>t−1</sub><sup>T</sup>k<sub>t</sub><br>
+                    S<sub>t</sub> = S̃<sub>t−1</sub> + β<sub>t</sub>k<sub>t</sub>e<sub>t</sub><sup>T</sup><br>
+                    o<sub>t</sub> = S<sub>t</sub><sup>T</sup>q<sub>t</sub></div>
+                <p>α controls what survives in each key direction. β controls the strength of the corrective write.
+                    Queries and keys are normalized, and short causal convolutions provide local context before the
+                    recurrence. The fixed state summarizes the entire processed prefix, not just a sliding window.
+                    Its weakness is finite capacity, so several associations can compete for the same state
+                    directions.</p>
+                <p>The released linear-attention configuration has 64 heads of width 128 and convolution width four.
+                    It bounds log retention using a lower bound of −5. In a compact notation matching the released
+                    gate’s form:</p>
+                <div class="equation compact-equation">g<sub>t,h,c</sub> =
+                    −5 · sigmoid(exp(A<sub>h</sub>) · (z<sub>t,h,c</sub> + b<sub>h,c</sub>))<br>
+                    α<sub>t,h,c</sub> = exp(g<sub>t,h,c</sub>)
+                </div>
+                <p>Log retention therefore stays between −5 and zero, and retention stays between exp(−5) and one.
+                    This avoids arbitrarily extreme single-step decay in the fast implementation. It does not stop
+                    many consecutive decays from forgetting old content. The
+                    <a href="../../attention/#kda">KDA guide</a> derives the update and provides tested PyTorch,
+                    while the <a href="../kimi/#k3">Kimi K3 chapter</a> explains the related bounded-decay choice.</p>
+                <h3>8.3 NoPE global reads still operate on order-sensitive representations</h3>
+                <p>The sparse global layers retain a 512-dimensional MLA content latent but set the main rotary
+                    sub-dimension to zero. The configuration explicitly enables NoPE for that path. Those global
+                    reads do not add a separate RoPE key to each stored latent.</p>
+                <p>This does not make the model indifferent to token order. The KDA updates occur in sequence, use
+                    causal convolutions, and apply input-dependent decay. A later global query therefore comes from
+                    an order-sensitive representation. The
+                    <a href="../../positional-encoding/#nope">NoPE explanation</a> separates “no explicit position
+                    on this attention path” from “no order information in the network.” The vision encoder also has
+                    its own spatial position machinery.</p>
+                <h3 id="indexpool">8.4 IndexPool compresses the search keys, then expands selected groups into
+                    tokens</h3>
+                <p>IndexShare reuses a search result across layers. IndexPool instead reduces the number of entries
+                    searched within a layer. Flash groups four indexer keys into one compressed key. Its released
+                    implementation learns pooling weights separately for each key channel, including a learned
+                    within-group position bias.</p>
+                <div class="equation compact-equation">w<sub>r,c</sub> =
+                    softmax<sub>r∈{0,1,2,3}</sub>(gate(x<sub>4b+r</sub>)<sub>c</sub> + p<sub>r,c</sub>)<br>
+                    k̄<sub>b,c</sub><sup>I</sup> =
+                    Σ<sub>r=0</sub><sup>3</sup>w<sub>r,c</sub>k<sub>4b+r,c</sub><sup>I</sup></div>
+                <p>The subscript c denotes a channel. Different channels can weight different source tokens, so this
+                    is more expressive than taking an arithmetic mean or choosing one scalar weight for the entire
+                    key. The indexer then scores these pooled keys. The winning groups are expanded back into their
+                    physical token positions for the main sparse read.</p>
+                <p>In the released selection code, the 2,048 budget counts original tokens, not 2,048 groups. With
+                    groups of four, that is at most 512 complete selected groups. A partially filled group is kept
+                    outside the search budget, contributing up to three additional visible tokens. Only completed
+                    groups enter pooled search, preventing future keys in an unfinished group from leaking into the
+                    current query’s selection.</p>
+                <p>For example, after seven tokens at positions 0–6, positions 0–3 form a completed pool and 4–6
+                    are the unfinished tail. A query can score the completed pool and read the tail directly. It
+                    cannot pool position 7 before that token exists. After the eighth token arrives, 4–7 becomes
+                    another completed searchable group.</p>
+                <p>IndexPool compresses indexer keys, not the original token values used for main attention. This
+                    makes it related to <a href="../../attention/#qsa">QSA’s block search</a> and
+                    <a href="../../attention/#moba">MoBA’s block selection</a>, while its learned per-channel
+                    pooling and DSA-style indexer distinguish it from both. The grouping also changes the granularity
+                    of retrieval, because selecting one member exposes the rest of that group to main attention.</p>
+                <h3>8.5 mHC expands and constrains the residual paths</h3>
+                <p>A conventional block carries one running hidden vector. Manifold-constrained hyper-connections,
+                    or mHC, carries several streams. Flash’s released configuration uses four. Before an attention
+                    or FFN operation, learned coefficients combine them into the block’s input. Afterward, a learned
+                    gate distributes the new output back to the streams, alongside a mixing of the old streams.</p>
+                <div class="equation compact-equation">X<sub>l</sub> ∈ ℝ<sup>4×D</sup><br>
+                    u<sub>l</sub> = a<sub>l</sub><sup>T</sup>X<sub>l</sub><br>
+                    X<sub>l+1</sub> = R<sub>l</sub>X<sub>l</sub> + b<sub>l</sub>F<sub>l</sub>(u<sub>l</sub>)
+                </div>
+                <p>This schematic treats F’s output as a row vector. R mixes the old streams, a collapses them for
+                    the block, and b controls where the resulting correction is written. Input normalization and
+                    learned gates surround these operations in the actual implementation.</p>
+                <p>An unconstrained R could repeatedly multiply signal magnitudes through depth. mHC constrains
+                    that residual mixing to be approximately doubly stochastic: entries are nonnegative and each row
+                    and column sums to one. Sinkhorn normalization alternately normalizes rows and columns to approach
+                    that constraint. Flash’s configuration requests 20 such iterations.</p>
+                <p>Each residual output is then a mixture of existing streams instead of an arbitrary amplified
+                    combination. This constrains the old-state mixing path, not every learned transformation F in
+                    the entire network. The implementation ultimately averages the four streams before the final
+                    normalization. For the broader mechanism, see
+                    <a href="../deepseek/#v4">DeepSeek’s mHC explanation</a>. mHC expands paths within a layer stack,
+                    while <a href="../../linear-attention-residuals/#residual">Attention Residuals</a> selects from
+                    representations at different depths.</p>
+                <h3>8.6 Fixed recurrent memory still costs bandwidth</h3>
+                <p>At the released KDA dimensions, one head stores 128 × 128 state entries. Across 64 heads that is
+                    1,048,576 entries per recurrent layer and sequence. If stored in FP32, the matrix state alone
+                    occupies 4 MiB. Its size is independent of prompt length, but repeatedly reading and updating it
+                    can be expensive across a large serving batch. Convolution history and runtime buffers add more.</p>
+                <p>The sparse layers have the opposite storage behavior: their token cache grows with context. The
+                    hybrid reduces how many layers require that growing history, rather than eliminating it. These
+                    are separate budgets from storing 320B model parameters. Low active parameter count cannot by
+                    itself make all three fit into a small device.</p>
+                <p>The official technical post describes serving optimizations including deferred recurrent-state
+                    work through ReplaySSM, mixed cache precision, LayerSplit, and separated encode/prefill/decode
+                    resources. Their purpose is to reduce memory traffic and interference between workloads. The
+                    post’s comparative attention and cache reductions depend on its stated averaging and precision
+                    assumptions, so they should not be read as universal end-to-end speed ratios. <a
+                            href="#s10">[10]</a></p>
+                <h3>8.7 Native multimodal training connects visual feedback to the hybrid decoder</h3>
+                <p>The model is pretrained on a 30T-token multimodal corpus. Its released vision configuration lists
+                    a 24-layer encoder of width 1,024, 14-pixel patches, temporal patch size two, and spatial merging
+                    by two in each axis. The projected visual representation has the decoder’s width of 4,096.
+                    These released components are the evidence for Flash’s visual interface, rather than assuming it
+                    retains the AIMv2-Huge encoder of GLM-4.5V.</p>
+                <p>Combining a two-frame temporal grouping with a two-by-two spatial merge reduces the visual token
+                    count before the language path. For a compatible frame grid, temporal grouping reduces the frame
+                    count by two and spatial merging reduces the patch count per frame by four. The actual count
+                    also depends on resizing, frame selection, padding, and special tokens.</p>
+                <p>A visual coding task can now include a rendered page or screenshot in the next context, allowing
+                    the policy to compare its output with the requested result and revise its code. The architecture
+                    provides an input path for that feedback. Training must still teach the model to make useful
+                    revisions, and the external browser or renderer remains a tool. Native multimodality is therefore
+                    both a representation/training choice and part of the agent’s observation loop.</p>
+
+                <h2 id="loop">9. GLM-5.4: execute shared layers again, without duplicating their whole history</h2>
+                <p>A wider model adds parameters. A longer reasoning response adds generated tokens. A looped model
+                    adds another form of computation: it runs a group of existing layers more than once for each
+                    token. GLM-5.4’s official disclosure describes converting a pretrained GLM-5 base through continued
+                    training, with 28 layers executed for two iterations. <a href="#s12">[12]</a></p>
+                <h3>9.1 Parameter reuse increases effective depth</h3>
+                <p>Let F<sub>shared</sub> denote that group of layers. A simple two-pass calculation is
+                    h<sup>(1)</sup> = F<sub>shared</sub>(h<sup>(0)</sup>), followed by
+                    h<sup>(2)</sup> = F<sub>shared</sub>(h<sup>(1)</sup>). The parameters of F are the same in both
+                    calls, but its input has changed. The second pass can refine a representation already transformed
+                    by the first.</p>
+                <p>The extra pass adds 28 layer applications per token without adding a second independent set of
+                    those weights. It still incurs forward computation, activation traffic, and some cache work.
+                    Parameter efficiency therefore does not mean the second pass has zero latency. It is also
+                    different from repeatedly generating and re-reading a textual chain of thought.</p>
+                <figure class="author-figure">
+                    <a href="https://docs.z.ai/guides/llm/glm-5.4#the-loop-architecture" target="_blank" rel="noopener"><img
+                            src="https://cdn.bigmodel.cn/markdown/feishu-fbd39b457f-2.jpg"
+                            alt="Author illustration accompanying Z.ai's GLM-5.4 Loop Architecture description"
+                            loading="lazy" decoding="async"></a>
+                    <figcaption>Author illustration accompanying the Loop Architecture section of Z.ai’s GLM-5.4
+                        documentation. The following sections distinguish repeated computation, gated writes, and
+                        shared historical KV from the extra local cache.
+                        <a href="https://docs.z.ai/guides/llm/glm-5.4#the-loop-architecture">Original diagram and
+                            discussion</a>.
+                    </figcaption>
+                </figure>
+                <h3>9.2 Gated updates control how much each pass writes</h3>
+                <p>Inserting repeated transformations into a pretrained stack can shift hidden-state magnitudes and
+                    distributions away from what downstream layers expect. GLM-5.4 adds per-token gates for each
+                    iteration. A simple interpolation illustrates what such a gate controls:</p>
+                <div class="equation compact-equation">candidate<sup>(r)</sup> = F<sub>shared</sub>(h<sup>(r)</sup>)<br>
+                    h<sup>(r+1)</sup> = h<sup>(r)</sup> + g<sup>(r)</sup>(h<sup>(r)</sup>) ⊙
+                    (candidate<sup>(r)</sup> − h<sup>(r)</sup>)
+                </div>
+                <p>This equation illustrates gated write strength, rather than specifying every internal gate in the
+                    checkpoint. A small gate preserves most of the incoming state, while a larger one accepts more
+                    of the candidate update. Because the gate depends on the token and iteration, the same shared
+                    transformation need not write with equal strength on both passes.</p>
+                <p>The published analysis observes more conservative first-pass writes and stronger second-pass
+                    refinement, with harder tokens receiving larger early updates. These are learned behavior patterns,
+                    not manually assigned labels such as “planning layer” and “verification layer.” The model’s
+                    token-dependent internal computation remains more flexible than that description would suggest.</p>
+                <h3>9.3 Global sharing and a fresh local window keep the extra cache bounded</h3>
+                <p>A naive loop keeps independent full-history keys and values for each pass. That makes storage
+                    grow with both context length and loop count. GLM-5.4’s second pass instead combines sparse global
+                    KV from the first pass with its own recent KV inside a sliding window.</p>
+                <div class="equation compact-equation">C<sub>second pass</sub>(t) =
+                    {(K<sub>j</sub><sup>(1)</sup>,V<sub>j</sub><sup>(1)</sup>) : j ∈ J<sub>t</sub><sup>(1)</sup>}<br>
+                    ∪ {(K<sub>j</sub><sup>(2)</sup>,V<sub>j</sub><sup>(2)</sup>) :
+                    max(0,t−w+1) ≤ j ≤ t}
+                </div>
+                <p>This schematic describes the available representations, not a requirement to materialize a
+                    concatenated tensor. J is the sparse global selection and w is the local window. A position can
+                    appear in both streams because its first-pass and second-pass representations are different.
+                    Removing one merely because the token index matches would discard information the design
+                    intentionally retains.</p>
+                <p>The second pass can therefore access a large historical context while also seeing recently
+                    refined representations. Its extra persistent history scales with w rather than the complete
+                    prompt length T. At a million tokens, that distinction is substantial. The
+                    <a href="../../attention/#sparse-details">sparse-attention implementation discussion</a>
+                    explains why the chosen read pattern and stored representation have to be considered separately.</p>
+                <h3>9.4 Reuse the search, recompute the interpretation</h3>
+                <p>The second loop also reuses the first loop’s sparse indices. Its queries and attention scores can
+                    change, but it does not perform another global indexer search to choose the same kind of shortlist.
+                    This is reuse across iterations of shared layers, whereas GLM-5.2’s IndexShare reuses positions
+                    across different neighboring layers. Both reduce repeated retrieval work along a different axis.</p>
+                <p>The disclosed model uses two iterations of the selected group. A token-dependent gate is not the
+                    same as a token-dependent number of loop iterations. Adaptive loop count is described as a future
+                    research direction, so it should not be assumed to be a deployed feature.</p>
+                <p>The official interface accepts visual input, but the loop disclosure does not establish that
+                    every visual-encoder component is identical to GLM-5.3-Flash. The architecture described here is
+                    the repeated GLM-5-derived computation and its memory design. Comparisons to the parameter counts
+                    of much larger models are capability claims, not evidence that GLM-5.4 contains those additional
+                    parameters.</p>
+
+                <h2 id="compare">10. Compare the computation, the memory, and the training change</h2>
+                <div class="matrix">
+                    <table>
+                        <thead>
+                        <tr>
+                            <th>Model or branch</th>
+                            <th>Reported parameter tier</th>
+                            <th>Token mixing and memory</th>
+                            <th>Consequence</th>
+                        </tr>
+                        </thead>
+                        <tbody>
+                        <tr>
+                            <td>GLM-4 / 0414</td>
+                            <td>Public 9B and 32B dense variants</td>
+                            <td>Grouped KV attention, dense FFNs, checkpoint-specific RoPE</td>
+                            <td>A compact baseline with a growing token cache. All Tools adds trained tool
+                                interaction.
+                            </td>
+                        </tr>
+                        <tr>
+                            <td>GLM-4.1V / 4.6V-Flash</td>
+                            <td>9B language base plus vision components</td>
+                            <td>Vision encoder and adapter into a dense decoder</td>
+                            <td>Spatial/temporal visual input and reasoning-oriented multimodal training.</td>
+                        </tr>
+                        <tr>
+                            <td>GLM-4.5 / Air</td>
+                            <td>355B / 32B active<br>106B / 12B active</td>
+                            <td>GQA, mostly MoE FFNs, shared expert and eight routed experts</td>
+                            <td>More available capacity than each token executes, with substantial sequential depth.
+                            </td>
+                        </tr>
+                        <tr>
+                            <td>GLM-4.5V / 4.6V</td>
+                            <td>Air-based 106B / 12B-active tier</td>
+                            <td>Visual encoder and adapter with the Air language backbone</td>
+                            <td>Multimodal sparse capacity, curriculum RL, and later visual tool interaction.</td>
+                        </tr>
+                        <tr>
+                            <td>GLM-5</td>
+                            <td>744B / 40B active</td>
+                            <td>MLA-256 and DSA, shared-parameter MTP</td>
+                            <td>Smaller main cache per layer and selective reads. Muon Split makes the attention recipe
+                                effective.
+                            </td>
+                        </tr>
+                        <tr>
+                            <td>GLM-5.2 → 5.3</td>
+                            <td>Large GLM-5-family base</td>
+                            <td>Cross-layer IndexShare, MTP IndexShare/KVShare, 1M window</td>
+                            <td>Less repeated retrieval work. 5.3’s published change is post-training on the 5.2 base.
+                            </td>
+                        </tr>
+                        <tr>
+                            <td>GLM-5.3-Flash</td>
+                            <td>320B / 18B active</td>
+                            <td>34 KDA + 11 NoPE DSA layers, IndexPool, four-stream mHC</td>
+                            <td>Most layers carry fixed-size recurrent state, with a smaller set of token-retrieval
+                                layers.
+                            </td>
+                        </tr>
+                        <tr>
+                            <td>GLM-5.4</td>
+                            <td>Approximately 750B disclosed scale, reused weights</td>
+                            <td>28 shared layers repeated twice, global KV/index reuse and fresh local KV</td>
+                            <td>More effective depth without duplicating those parameters or a second full-history
+                                cache.
+                            </td>
+                        </tr>
+                        </tbody>
+                    </table>
+                </div>
+                <p class="source-note">Counts follow the cited report or released model rather than a uniform
+                    accounting convention. GLM-4.5’s report includes MTP but excludes embeddings and the output layer
+                    in its architecture comparison. The GLM-5 report describes an 80-layer design in its scaling
+                    discussion, while its released configuration lists 78 decoder layers. Use that configuration when
+                    reproducing the checkpoint. Visual components also make a language-base count different from the
+                    complete VLM count.</p>
+                <h3>10.1 Three independent questions for choosing or serving a model</h3>
+                <p><strong>What weights must be resident?</strong> MoE reduces active computation, but all experts
+                    still need an effective storage and placement strategy. A 320B-total model is not a small model
+                    to load merely because it activates 18B parameters. Quantized weights, expert parallelism, or
+                    offloading affect the deployment independently of its attention design.</p>
+                <p><strong>What history must be kept?</strong> GQA stores token keys and values. MLA stores compact
+                    token latents. DSA selects reads from those entries. IndexShare avoids repeated selection, while
+                    KDA replaces token history with a recurrent matrix in its own layers. A hybrid carries both kinds
+                    of state. Sharing KV across drafting steps or loops has a different effect again.</p>
+                <p><strong>How much useful computation does the task need?</strong> More reasoning tokens, more
+                    tool turns, more draft tokens, and another internal layer pass spend compute in different places.
+                    A faster isolated decode kernel does not guarantee a shorter task if the policy needs more
+                    unsuccessful actions. Compare completed tasks at the relevant context length, batching, precision,
+                    and reasoning setting rather than treating one throughput number as an architecture ranking.</p>
+                <div class="reading-links"><strong>Continue by mechanism.</strong> Review
+                    <a href="../../attention/#mla">latent KV compression</a>,
+                    <a href="../../attention/#dsa">sparse token retrieval</a>,
+                    <a href="../../attention/#kda">corrective recurrent memory</a>, and
+                    <a href="../../positional-encoding/#nope">NoPE in hybrid networks</a>. The
+                    <a href="../deepseek/">DeepSeek</a>, <a href="../kimi/">Kimi</a>, and
+                    <a href="../qwen/">Qwen</a> guides compare how other model families combine those choices.
+                </div>
+
+                <hr>
+                <section class="sources" id="sources">
+                    <h2>Primary sources</h2>
+                    <p>The early models establish the baseline. The modern architecture and training discussion uses
+                        the GLM-4.5/5 reports, the current GLM-V revision, IndexCache, and official releases. Released
+                        configurations supply checkpoint-specific details where the technical posts are less
+                        precise.</p>
+                    <ol>
+                        <li id="s1"><a href="https://arxiv.org/abs/2406.12793">ChatGLM: A Family of Large Language
+                            Models from GLM-130B to GLM-4 All Tools</a>, June 2024. Baseline architecture, ChatGLM2/3
+                            context, long-context alignment, and the All Tools interface.
+                        </li>
+                        <li id="s2"><a href="https://github.com/zai-org/GLM-4">GLM-4-0414 official repository</a> and
+                            <a href="https://huggingface.co/zai-org/GLM-4-32B-0414/raw/main/config.json">32B released
+                                configuration</a>, April 2025. Exact 0414 dimensions, partial RoPE, GLM-Z1 and
+                            Rumination.
+                        </li>
+                        <li id="s3"><a href="https://arxiv.org/abs/2408.16500">CogVLM2: Visual Language Models for Image
+                            and Video Understanding</a>, August 2024. Its GLM-4V discussion distinguishes text-image
+                            co-training from CogVLM2’s visual experts.
+                        </li>
+                        <li id="s4"><a href="https://arxiv.org/abs/2507.01006">GLM-4.5V and GLM-4.1V-Thinking: Towards
+                            Versatile Multimodal Reasoning with Scalable Reinforcement Learning</a>, July 2025,
+                            <a href="https://arxiv.org/html/2507.01006v6">revision 6, January 2026</a>. The updated
+                            report also covers GLM-4.6V and Flash. <a href="https://github.com/zai-org/GLM-V">Official
+                                repository</a> and <a href="https://z.ai/blog/glm-4.6v">4.6V release</a>.
+                        </li>
+                        <li id="s5"><a href="https://arxiv.org/abs/2508.06471">GLM-4.5: Agentic, Reasoning, and Coding
+                            (ARC) Foundation Models</a>, August 2025. MoE/GQA design, Muon, mid-training, specialist
+                            training and unification. <a href="https://github.com/zai-org/GLM-4.5">Official
+                                repository</a>.
+                        </li>
+                        <li id="s6"><a href="https://z.ai/blog/glm-4.6">GLM-4.6 official technical release</a> and
+                            <a href="https://z.ai/blog/glm-4.7">GLM-4.7 technical release</a>, 2025. Context and
+                            thinking changes. <a href="https://huggingface.co/zai-org/GLM-4.7-Flash">GLM-4.7-Flash</a>
+                            documents the separate compact 30B/3B-active tier.
+                        </li>
+                        <li id="s7"><a href="https://arxiv.org/abs/2602.15763">GLM-5: from Vibe Coding to Agentic
+                            Engineering</a>, February 2026. MLA-256, Muon Split, DSA, MTP and agent RL.
+                            <a href="https://huggingface.co/zai-org/GLM-5/raw/main/config.json">Released
+                                configuration</a>,
+                            <a href="https://github.com/zai-org/GLM-5">official repository</a>, and
+                            <a href="https://github.com/THUDM/slime">slime training framework</a>.
+                        </li>
+                        <li id="s8"><a href="https://arxiv.org/abs/2603.12201">IndexCache: Accelerating Sparse Attention
+                            via Cross-Layer Index Reuse</a>, March 2026. Full/Shared execution, searched layer patterns,
+                            and multi-layer indexer distillation.
+                        </li>
+                        <li id="s9"><a href="https://z.ai/blog/glm-5.2">GLM-5.2 official technical post</a>, June 2026,
+                            also published in full on <a href="https://huggingface.co/blog/zai-org/glm-52-blog">Z.ai’s
+                                Hugging Face blog</a>. IndexShare, MTP KVShare, critic-based long-horizon RL, and
+                            serving. <a href="https://huggingface.co/zai-org/GLM-5.2/raw/main/config.json">5.2
+                                configuration</a> and <a href="https://huggingface.co/zai-org/GLM-5.3">GLM-5.3 model
+                                card</a>, which explicitly identifies the same base.
+                        </li>
+                        <li id="s10"><a href="https://z.ai/blog/glm-5.3-flash">GLM-5.3-Flash: Frontier Intelligence,
+                            Flash Cost</a>, August 2026. Hybrid native multimodal architecture, IndexPool, mHC and
+                            serving co-design. <a href="https://huggingface.co/zai-org/GLM-5.3-Flash">Official model
+                                card</a> and <a href="https://docs.z.ai/guides/vlm/glm-5.3-flash">developer overview</a>.
+                        </li>
+                        <li id="s11"><a href="https://huggingface.co/zai-org/GLM-5.3-Flash/raw/main/config.json">GLM-5.3-Flash
+                            released configuration</a> and <a
+                                href="https://github.com/huggingface/transformers/blob/main/src/transformers/models/glm5_next/modeling_glm5_next.py">model
+                            implementation linked by the official release</a>. Layer pattern, bounded KDA gate,
+                            learned channel-wise index pooling, token-budget expansion, mHC, and visual components.
+                            Details checked December 2026.
+                        </li>
+                        <li id="s12"><a href="https://z.ai/blog/glm-5.4">GLM-5.4 technical post</a> and
+                            <a href="https://docs.z.ai/guides/llm/glm-5.4">official architecture documentation</a>.
+                            Repeated layers, gated progressive writes, cross-loop global/local KV and index reuse.
+                            The earlier GLM-5 report alone does not document these later loop changes.
+                        </li>
+                    </ol>
+                </section>
+            </div>
+        </div>
+    </article>
+</main>
+<footer><a class="wordmark" href="../../"><span class="mark">∿</span> stucksam</a>
+    <p>Notes on learning machines, in public.</p><span>© 2026</span></footer>
+</body>
+</html>

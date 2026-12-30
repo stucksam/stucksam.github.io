@@ -133,6 +133,10 @@ def apply_rope(q_or_k, base=10_000):
 
 # Apply after Q/K projection; do not rotate V.</code></pre>
                 <h2 id="mrope">Multimodal RoPE <span>(M-RoPE)</span></h2>
+                <p>The <a href="../llms/glm/#vision-position">GLM-V architecture guide</a> provides another example:
+                    two-axis RoPE and interpolated absolute embeddings in its vision encoder, with three-coordinate
+                    rotary position in the language decoder. These are separate position mechanisms on opposite sides
+                    of the visual adapter.</p>
                 <p>RoPE normally gives every query and key one position, its place in the text sequence. That is enough
                     for prose, but an image patch has a row and column, and a video patch also has a time. M-RoPE keeps
                     RoPE’s useful relative-position property while splitting the head dimensions into independent
@@ -227,6 +231,9 @@ def apply_mrope(q, k, position_ids, axis_widths):
                 <p>These are not magic switches. A context extension changes the model’s positional distribution; robust
                     results normally require continued training or targeted fine-tuning at the new length.</p>
                 <h2 id="nope">No positional encoding <span>(NoPE)</span></h2>
+                <p>See <a href="../llms/glm/#flash">GLM-5.3-Flash</a> for a released hybrid that removes RoPE from
+                    its sparse global attention while retaining ordered, position-sensitive KDA updates. Its vision
+                    encoder has a separate spatial position path.</p>
                 <p><strong>NoPE is not “the model has no order.”</strong> It means no explicit positional embeddings,
                     relative bias, or RoPE are injected into the full-attention path. In a causal decoder, the
                     triangular mask still exposes a token’s place: the first token can attend to one position, the next
