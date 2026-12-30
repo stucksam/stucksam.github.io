@@ -1,12 +1,175 @@
 """Small, runnable reference implementations for the attention article.
 
-These are deliberately clear rather than fused or production-optimised.  They
-operate on a whole causal sequence and are useful for checking tensor shapes.
+These are deliberately clear rather than fused or production-optimised. They
+operate on a whole causal sequence. The KDA recurrence also returns state for
+continuation. See test_kimi_attention.py for numerical and gradient checks.
+
+KDA: https://arxiv.org/abs/2510.26692
+MoBA: https://arxiv.org/abs/2502.13189
 """
 
 import torch
 from dataclasses import dataclass
 from torch import Tensor, nn
+from torch.nn import functional as F
+
+
+def kda_step(state: Tensor, q: Tensor, k: Tensor, v: Tensor,
+             alpha: Tensor, beta: Tensor, scale: float = 1.0) -> tuple[Tensor, Tensor]:
+    """One KDA update, using the paper's [key, value] state orientation.
+
+    Leading dimensions (for example batch and heads) must match. q, k, alpha
+    end in d_key, v ends in d_value, beta has only the leading dimensions.
+    Inputs q and k are already L2-normalized. alpha is retention, not log decay.
+    scale=1 follows the written recurrence; kernels often scale q by d_key**-.5.
+    """
+    decayed = alpha.unsqueeze(-1) * state
+    prediction = torch.einsum("...kv,...k->...v", decayed, k)
+    error = v - prediction
+    state = decayed + beta[..., None, None] * k[..., :, None] * error[..., None, :]
+    output = torch.einsum("...kv,...k->...v", state, q) * scale
+    return output, state
+
+
+def kda_recurrent(q: Tensor, k: Tensor, v: Tensor, alpha: Tensor, beta: Tensor,
+                  initial_state: Tensor | None = None,
+                  scale: float = 1.0) -> tuple[Tensor, Tensor]:
+    """Causal recurrence over [B,T,H,d] tensors, returning output and final state.
+
+    beta is [B,T,H], alpha is [B,T,H,d_key]. State is [B,H,d_key,d_value].
+    FP16/BF16 inputs accumulate in FP32. This token loop is a correctness
+    reference, not the chunkwise parallel algorithm used for GPU training.
+    """
+    if q.ndim != 4 or q.size(1) == 0:
+        raise ValueError("q must have shape [B,T,H,d_key] with T > 0")
+    if k.shape != q.shape or alpha.shape != q.shape or beta.shape != q.shape[:-1]:
+        raise ValueError("k/alpha must match q, beta must have shape [B,T,H]")
+    if v.shape[:3] != q.shape[:3]:
+        raise ValueError("v must share q's batch, time and head dimensions")
+    dtype = torch.float32 if q.dtype in (torch.float16, torch.bfloat16) else q.dtype
+    state_shape = (q.size(0), q.size(2), q.size(3), v.size(3))
+    state = q.new_zeros(state_shape, dtype=dtype) if initial_state is None else initial_state.to(dtype)
+    if state.shape != state_shape:
+        raise ValueError("initial_state must have shape [B,H,d_key,d_value]")
+    qf, kf, vf, af, bf = (x.to(dtype) for x in (q, k, v, alpha, beta))
+    outputs = []
+    for t in range(q.size(1)):
+        output, state = kda_step(state, qf[:, t], kf[:, t], vf[:, t],
+                                 af[:, t], bf[:, t], scale)
+        outputs.append(output)
+    return torch.stack(outputs, dim=1).to(v.dtype), state
+
+
+class KimiDeltaAttention(nn.Module):
+    """Educational KDA layer with causal convolutions, gates and head RMSNorm.
+
+    Implements original Kimi Linear's unbounded log-decay parameterization.
+    This is not a checkpoint loader. forward processes a complete sequence.
+    Streaming the whole layer also requires convolution history, whereas
+    kda_recurrent alone can continue directly from its returned matrix state.
+    """
+
+    def __init__(self, dim: int, heads: int = 4, conv_size: int = 4):
+        super().__init__()
+        if dim % heads or conv_size < 1:
+            raise ValueError("dim must divide into heads, conv_size must be positive")
+        self.heads, self.width, self.conv_size = heads, dim // heads, conv_size
+        self.qkv = nn.Linear(dim, 3 * dim, bias=False)
+        self.conv = nn.Conv1d(3 * dim, 3 * dim, conv_size, groups=3 * dim, bias=False)
+        self.decay = nn.Sequential(nn.Linear(dim, self.width, bias=False),
+                                   nn.Linear(self.width, dim, bias=False))
+        self.log_rate = nn.Parameter(torch.zeros(heads))
+        self.decay_bias = nn.Parameter(torch.zeros(heads, self.width))
+        self.beta = nn.Linear(dim, heads, bias=False)
+        self.gate = nn.Sequential(nn.Linear(dim, self.width, bias=False),
+                                  nn.Linear(self.width, dim, bias=False))
+        self.norm_weight = nn.Parameter(torch.ones(heads, self.width))
+        self.out = nn.Linear(dim, dim, bias=False)
+
+    def forward(self, x: Tensor) -> Tensor:
+        batch, time, dim = x.shape
+        projected = self.qkv(x).transpose(1, 2)
+        local = F.silu(self.conv(F.pad(projected, (self.conv_size - 1, 0))))
+        q, k, v = (t.reshape(batch, time, self.heads, self.width)
+                   for t in local.transpose(1, 2).chunk(3, dim=-1))
+        q, k = F.normalize(q, dim=-1), F.normalize(k, dim=-1)
+        z = self.decay(x).reshape_as(q).float() + self.decay_bias.float()
+        log_alpha = -self.log_rate.float().exp()[None, None, :, None] * F.softplus(z)
+        alpha, beta = log_alpha.exp(), self.beta(x).sigmoid()
+        y, _ = kda_recurrent(q, k, v, alpha, beta, scale=self.width ** -0.5)
+        yf = y.float()
+        y = (yf * torch.rsqrt(yf.square().mean(-1, keepdim=True) + 1e-6))
+        y = (y * self.norm_weight).to(x.dtype).reshape(batch, time, dim)
+        return self.out(y * self.gate(x).sigmoid())
+
+
+def moba_attention(q: Tensor, k: Tensor, v: Tensor, block_size: int = 4,
+                   top_k: int = 3) -> Tensor:
+    """MoBA over [B,T,H,d] tensors. top_k INCLUDES the mandatory current block.
+
+    Routes each query/head using mean original keys of complete earlier blocks,
+    then gathers their original tokens plus the current block. One softmax
+    normalizes the union. No learned router, padding, or external kernels.
+    Loops over query blocks to avoid building a full T-by-T attention matrix.
+    All sequences in the batch have the same valid length; packed sequences,
+    dropout, positional encodings, KV-cache updates and GQA are out of scope.
+    """
+    if block_size < 1 or top_k < 1:
+        raise ValueError("block_size and top_k must be positive")
+    if q.ndim != 4 or q.size(1) == 0 or k.shape != q.shape or v.shape[:3] != q.shape[:3]:
+        raise ValueError("q/k must be [B,T,H,d_key], v must be [B,T,H,d_value], T > 0")
+    batch, time, heads, width = q.shape
+    qh, kh, vh = (x.transpose(1, 2) for x in (q, k, v))
+    dtype = torch.float32 if q.dtype in (torch.float16, torch.bfloat16) else q.dtype
+    # Only complete blocks can ever be historical candidates.
+    complete = time // block_size
+    means = kh[:, :, :complete * block_size].to(dtype).reshape(
+        batch, heads, complete, block_size, width).mean(dim=-2)
+    batch_index = torch.arange(batch, device=q.device)[:, None, None, None]
+    head_index = torch.arange(heads, device=q.device)[None, :, None, None]
+    offsets = torch.arange(block_size, device=q.device)
+    outputs = []
+    for start in range(0, time, block_size):
+        end = min(start + block_size, time)
+        query = qh[:, :, start:end].to(dtype)
+        block = start // block_size
+        keep = min(top_k - 1, block)
+        local = torch.arange(start, end, device=q.device)
+        indices = local.view(1, 1, 1, -1).expand(batch, heads, end - start, -1)
+        if keep:
+            # Future and current block summaries never enter this routing score.
+            scores = query @ means[:, :, :block].transpose(-1, -2)
+            selected = scores.topk(keep, dim=-1).indices
+            historical = (selected[..., None] * block_size + offsets).flatten(-2)
+            indices = torch.cat((historical, indices), dim=-1)
+        selected_k = kh[batch_index, head_index, indices].to(dtype)
+        selected_v = vh[batch_index, head_index, indices].to(dtype)
+        logits = (query.unsqueeze(-2) * selected_k).sum(-1) * width ** -0.5
+        positions = torch.arange(start, end, device=q.device)
+        logits = logits.masked_fill(indices > positions[None, None, :, None], float("-inf"))
+        y = (logits.softmax(-1).unsqueeze(-1) * selected_v).sum(-2)
+        outputs.append(y)
+    return torch.cat(outputs, dim=2).transpose(1, 2).to(v.dtype)
+
+
+class MixtureOfBlockAttention(nn.Module):
+    """Projected multi-head MoBA layer, without model-specific positional encoding."""
+
+    def __init__(self, dim: int, heads: int = 4, block_size: int = 4, top_k: int = 3):
+        super().__init__()
+        if dim % heads:
+            raise ValueError("dim must divide into heads")
+        self.heads, self.width = heads, dim // heads
+        self.block_size, self.top_k = block_size, top_k
+        self.qkv = nn.Linear(dim, dim * 3, bias=False)
+        self.out = nn.Linear(dim, dim, bias=False)
+
+    def forward(self, x: Tensor) -> Tensor:
+        batch, time, dim = x.shape
+        q, k, v = (t.reshape(batch, time, self.heads, self.width)
+                   for t in self.qkv(x).chunk(3, dim=-1))
+        y = moba_attention(q, k, v, self.block_size, self.top_k)
+        return self.out(y.reshape(batch, time, dim))
 
 
 def causal_mask(scores: Tensor, key_positions: Tensor) -> Tensor:
@@ -187,7 +350,7 @@ class QwenSparseAttention(nn.Module):
         # Expand selected blocks back to their original token indices for core attention.
         offsets = torch.arange(self.block_size, device=x.device)
         block_tokens = (selected_blocks[..., None] * self.block_size + offsets).flatten(-2)
-        block_valid = selected_scores.isfinite()[..., None].expand_as(selected_blocks[..., None]).reshape(batch, time, -1)
+        block_valid = selected_scores.isfinite()[..., None].expand(-1, -1, -1, self.block_size).reshape(batch, time, -1)
         block_valid = block_valid & (block_tokens < time) & (block_tokens <= positions[None, :, None])
 
         # Always retain the current incomplete block for local precision.
@@ -195,6 +358,9 @@ class QwenSparseAttention(nn.Module):
         tail_tokens = tail_start[:, None] + offsets[None, :]
         tail_tokens = tail_tokens[None].expand(batch, -1, -1)
         tail_valid = (tail_tokens < time) & (tail_tokens <= positions[None, :, None])
+        # A completed current block may already be selected. Include it only once.
+        tail_valid = tail_valid & ~((tail_tokens[..., None] == block_tokens[:, :, None, :])
+                                    & block_valid[:, :, None, :]).any(dim=-1)
         indices = torch.cat((block_tokens, tail_tokens), dim=-1).clamp_max(time - 1)
         valid = torch.cat((block_valid, tail_valid), dim=-1)
         y = attend_selected(q, k, v, indices, valid)
@@ -230,6 +396,9 @@ class CSA2Layer(CompressedSparseAttention):
 
 if __name__ == "__main__":
     x = torch.randn(2, 16, 32)
+    for model in (KimiDeltaAttention(32), MixtureOfBlockAttention(32)):
+        result = model(x)
+        assert result.shape == x.shape and torch.isfinite(result).all()
     assert DeepSeekSparseAttention(32)(x).shape == x.shape
     assert CompressedSparseAttention(32)(x).shape == x.shape
     assert HeavilyCompressedAttention(32, block_size=8)(x).shape == x.shape

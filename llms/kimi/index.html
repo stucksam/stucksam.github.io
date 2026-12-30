@@ -359,8 +359,10 @@
                 <p>The state has a fixed number of entries, so its storage does not grow with prompt length. However,
                     many associations must share those entries. This finite capacity is why the architecture retains
                     MLA: it can directly revisit a particular earlier passage that the recurrent state may have
-                    compressed imperfectly. The <a href="../../linear-attention-residuals/#kda">dedicated KDA
-                        explanation</a> derives this recurrence and its relation to online error correction.</p>
+                    compressed imperfectly. The <a href="../../attention/#kda">attention guide’s KDA section</a>
+                    walks through a numerical example and provides tested PyTorch implementations of the recurrence
+                    and surrounding layer. The <a href="../../linear-attention-residuals/#kda">Kimi Linear paper
+                        note</a> follows its relation to online error correction and attention across depth.</p>
                 <h3>7.2 Recurrent semantics with parallel training kernels</h3>
                 <p>A recurrence describes dependencies, but a training implementation need not perform one tiny GPU
                     operation per token. Kimi Linear groups tokens into chunks, expresses within-chunk interactions as
@@ -473,7 +475,8 @@
                                 href="https://arxiv.org/html/2607.24653v2#S2.F3">Original figure and explanation</a>.
                     </figcaption>
                 </figure>
-                <p>K3 retains the corrective KDA recurrence from <a href="#linear">Section 7</a>, but changes how its
+                <p>K3 retains the corrective KDA recurrence from <a href="#linear">Section 7</a> and the
+                    <a href="../../attention/#kda">attention guide</a>, but changes how its
                     decay is parameterised. The log decay is bounded below at −5. A simplified statement of the mapping
                     is:</p>
                 <div class="equation compact-equation">g<sub>t</sub><sup>h</sup> = −5
@@ -774,11 +777,15 @@
                     This applies the selection idea of MoE to context access rather than feed-forward parameters. <a
                             href="#s10">[10]</a></p>
                 <div class="equation compact-equation">k̄<sub>b</sub> = mean<sub>j∈block b</sub>(k<sub>j</sub>)<br>B(q)
-                    = TopK<sub>k</sub>(q · k̄<sub>b</sub>)<br>o = softmax(qK<sub>selected</sub><sup>T</sup> / √d)V<sub>selected</sub>
+                    = TopK<sub>k−1</sub>({q · k̄<sub>b</sub> : b &lt; current block}) ∪ {current block}<br>
+                    o = softmax(qK<sub>selected, causal</sub><sup>T</sup> / √d)V<sub>selected, causal</sub>
                 </div>
                 <p>The model trades a global token-by-token comparison for a smaller routing operation plus exact
-                    attention within selected blocks. The <a href="../../attention/#sparse">sparse-attention
-                        introduction</a> explains this general trade-off. <a href="../../attention/#qsa">QSA</a> also
+                    attention within selected blocks. The <a href="../../attention/#moba">detailed MoBA explainer
+                        and PyTorch reference</a> covers per-head mean-key routing, the mandatory current block,
+                    causal masking, and one softmax over all selected tokens. The block budget includes that current
+                    block, so Top-3 means at most two historical blocks plus the current one.
+                    <a href="../../attention/#qsa">QSA</a> also
                     compresses its search index while preserving token-level core reads, so it is a useful comparison.
                     Similar selection units do not make the implementations or training losses identical.</p>
                 <p>The MoBA paper reports use in Kimi’s long-context service. It does not establish that every released
@@ -862,7 +869,8 @@
                     features are read. Agent training determines how many useful model and tool steps the system can
                     complete with those resources.</p>
                 <div class="reading-links"><strong>Continue by mechanism.</strong> Compare <a
-                        href="../../attention/#mla">MLA</a> with <a href="../../attention/#qsa">sparse retrieval</a>,
+                        href="../../attention/#mla">MLA</a>, <a href="../../attention/#kda">KDA’s recurrent memory</a>,
+                    and <a href="../../attention/#moba">MoBA’s sparse retrieval</a>,
                     review <a href="../../positional-encoding/#nope">NoPE and implicit order</a>, or follow the
                     derivations for <a href="../../linear-attention-residuals/#kda">KDA</a> and <a
                             href="../../linear-attention-residuals/#residual">attention across depth</a>. The <a
