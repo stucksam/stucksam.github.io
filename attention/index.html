@@ -190,7 +190,8 @@ class MultiQueryAttention(nn.Module):
                     them—it first compresses each token’s KV state into a small <strong>latent vector</strong>. That
                     latent is what enters the cache.</p>
                 <p>For applications of this mechanism across a model family, see the <a href="../llms/kimi/#k2">Kimi K2
-                    architecture</a> and the <a href="../llms/kimi/#k3">K3 hybrid of KDA and Gated MLA</a>.</p>
+                    architecture</a>, the <a href="../llms/kimi/#k3">K3 hybrid of KDA and Gated MLA</a>, and
+                    <a href="../llms/glm/#glm5">GLM-5’s MLA-256 and Muon Split</a>.</p>
                 <div class="mechanism mla">
                     <div class="diagram-node"><b>token state</b><small>h<sub>t</sub></small></div>
                     <i>→</i>
@@ -274,7 +275,9 @@ class MultiHeadLatentAttention(nn.Module):
                     <a href="https://arxiv.org/html/2510.26692v2#S3">[Kimi Linear, §3]</a></p>
                 <p>This changes the memory itself, rather than finding a cheaper way to search the same token cache.
                     For how KDA fits into a complete model, see <a href="../llms/kimi/#linear">Kimi Linear</a> and the
-                    later <a href="../llms/kimi/#k3">K3 architecture</a>. The separate
+                    later <a href="../llms/kimi/#k3">K3 architecture</a>. The
+                    <a href="../llms/glm/#flash">GLM-5.3-Flash guide</a> explains another released KDA/sparse-attention
+                    hybrid, including its bounded decay and NoPE global layers. The separate
                     <a href="../linear-attention-residuals/#lineage">Kimi Linear and Attention Residuals note</a>
                     follows the progression from additive memory to the delta rule and then contrasts attention over
                     tokens with attention over network depth.</p>
@@ -284,7 +287,8 @@ class MultiHeadLatentAttention(nn.Module):
                     that the memory currently associates with that key. In the simplest unnormalized linear
                     attention, a new association is just added:</p>
                 <div class="equation compact-equation">S<sub>t</sub> = S<sub>t−1</sub> +
-                    k<sub>t</sub>v<sub>t</sub><sup>T</sup><br>o<sub>t</sub> = S<sub>t</sub><sup>T</sup>q<sub>t</sub></div>
+                    k<sub>t</sub>v<sub>t</sub><sup>T</sup><br>o<sub>t</sub> = S<sub>t</sub><sup>T</sup>q<sub>t</sub>
+                </div>
                 <p>The outer product kv<sup>T</sup> writes a value along a key direction. Because the output can be
                     expanded as a sum of (q<sub>t</sub><sup>T</sup>k<sub>j</sub>)v<sub>j</sub> terms, the matrix
                     represents a content-dependent weighted read of the past. Unlike softmax attention, this formula
@@ -308,13 +312,16 @@ class MultiHeadLatentAttention(nn.Module):
                     rows in a head equally. These rows are learned feature directions, not manually assigned topics.
                     The model learns which directions should persist for the current input.</p>
                 <div class="attention-pipeline">
-                    <div><b>Decay rows</b><span>α scales the old state</span></div><i>→</i>
-                    <div><b>Retrieve and correct</b><span>β controls the write</span></div><i>→</i>
+                    <div><b>Decay rows</b><span>α scales the old state</span></div>
+                    <i>→</i>
+                    <div><b>Retrieve and correct</b><span>β controls the write</span></div>
+                    <i>→</i>
                     <div><b>Read updated state</b><span>query returns a value</span></div>
                 </div>
                 <p class="math-label">KDA · ONE HEAD, ONE TOKEN</p>
                 <div class="equation compact-equation">S̃ = Diag(α<sub>t</sub>)S<sub>t−1</sub><br>
-                    r<sub>t</sub> = S̃<sup>T</sup>k<sub>t</sub>, &nbsp; e<sub>t</sub> = v<sub>t</sub> − r<sub>t</sub><br>
+                    r<sub>t</sub> = S̃<sup>T</sup>k<sub>t</sub>, &nbsp; e<sub>t</sub> = v<sub>t</sub> −
+                    r<sub>t</sub><br>
                     S<sub>t</sub> = S̃ + β<sub>t</sub>k<sub>t</sub>e<sub>t</sub><sup>T</sup><br>
                     o<sub>t</sub> = S<sub>t</sub><sup>T</sup>q<sub>t</sub></div>
                 <p>Read these operations in order. The retrieved value comes from the <em>decayed</em> state. β
@@ -325,7 +332,8 @@ class MultiHeadLatentAttention(nn.Module):
                     [3, 5], retention α = [0.5, 1], and key k = [1, 0]. The decayed rows are [1, 2] and [3, 5].
                     For value [7, 8] and β = 0.5, the error is [6, 6]. The correction adds [3, 3] to the first row
                     and nothing to the second. The new rows are [4, 5] and [3, 5]. A query [1, 0] reads [4, 5].
-                    Forgetting and writing performed distinct operations.</div>
+                    Forgetting and writing performed distinct operations.
+                </div>
                 <h3>What surrounds the state update in a KDA layer?</h3>
                 <p>Kimi Linear forms q, k, and v with learned projections followed by short causal convolutions and
                     SiLU, also called Swish. The convolution lets a channel use a few preceding positions before the
@@ -339,13 +347,16 @@ class MultiHeadLatentAttention(nn.Module):
                 <p>The original released implementation represents retention through its logarithm:</p>
                 <div class="equation compact-equation">z = W<sub>α,up</sub>W<sub>α,down</sub>x + b<br>
                     log α = −exp(A) · softplus(z), &nbsp; α = exp(log α)<br>
-                    β = sigmoid(W<sub>β</sub>x)</div>
+                    β = sigmoid(W<sub>β</sub>x)
+                </div>
                 <p>A is learned per head and z varies per key channel. Softplus returns a positive number, so
                     log α is negative and α lies between zero and one. A negative log close to zero retains memory,
                     while a more negative value forgets it faster. The reference below uses that original
                     parameterization. K3’s later <a href="../llms/kimi/#k3">bounded decay</a> is a separate change.
-                    <a href="https://huggingface.co/moonshotai/Kimi-Linear-48B-A3B-Instruct/blob/main/modeling_kimi.py">[Released model code]</a>
-                    <a href="https://github.com/fla-org/flash-linear-attention/blob/main/fla/ops/kda/gate.py">[Gate implementation]</a></p>
+                    <a href="https://huggingface.co/moonshotai/Kimi-Linear-48B-A3B-Instruct/blob/main/modeling_kimi.py">[Released
+                        model code]</a>
+                    <a href="https://github.com/fla-org/flash-linear-attention/blob/main/fla/ops/kda/gate.py">[Gate
+                        implementation]</a></p>
                 <h3>PyTorch: an explicit update and a stateful sequence</h3>
                 <p>The following step supports a batch and any number of heads. State has shape [B, H,
                     d<sub>k</sub>, d<sub>v</sub>], q, k, and α have shape [B, H, d<sub>k</sub>], v has shape
@@ -399,7 +410,7 @@ def kda_recurrent(q, k, v, alpha, beta, initial_state=None, scale=1.0):
                     transition matrix for every token. The sequential reference keeps those semantics visible.</p>
                 <p>The fixed state has finite capacity. It cannot promise lossless retrieval of an arbitrary earlier
                     passage. That is why the <a href="https://github.com/MoonshotAI/Kimi-Linear">Kimi Linear
-                    model</a> repeats three KDA layers and one MLA layer. Its global MLA layers use
+                        model</a> repeats three KDA layers and one MLA layer. Its global MLA layers use
                     <a href="../positional-encoding/#nope">NoPE</a>, while KDA’s ordered updates and decay carry
                     sequence-order information. The hybrid still has growing KV caches in its MLA layers.</p>
 
@@ -424,8 +435,10 @@ def kda_recurrent(q, k, v, alpha, beta, initial_state=None, scale=1.0):
                     vector k̄. A query scores completed earlier blocks by its dot product with their average keys.
                     The best historical blocks are selected, and the query’s own block is always included.</p>
                 <div class="attention-pipeline">
-                    <div><b>Mean key per block</b><span>routing index only</span></div><i>→</i>
-                    <div><b>Select past blocks</b><span>always add current block</span></div><i>→</i>
+                    <div><b>Mean key per block</b><span>routing index only</span></div>
+                    <i>→</i>
+                    <div><b>Select past blocks</b><span>always add current block</span></div>
+                    <i>→</i>
                     <div><b>Read original KV</b><span>one token-level softmax</span></div>
                 </div>
                 <div class="equation compact-equation">k̄<sub>b,h</sub> =
@@ -439,7 +452,8 @@ def kda_recurrent(q, k, v, alpha, beta, initial_state=None, scale=1.0):
                     historical blocks are selected. Early queries may have fewer available. Routing depends on the
                     query token and the head, so two tokens in one block need not select the same history, and two
                     heads can read different passages. The official implementation follows this convention.
-                    <a href="https://github.com/MoonshotAI/MoBA/blob/master/moba/moba_efficient.py">[Official MoBA code]</a></p>
+                    <a href="https://github.com/MoonshotAI/MoBA/blob/master/moba/moba_efficient.py">[Official MoBA
+                        code]</a></p>
                 <h3>Keep routing and attention causal</h3>
                 <p>A mean over a completed earlier block contains only past information. The current block is
                     different, because its later keys may not yet exist. Its inclusion must not depend on a score
@@ -529,10 +543,15 @@ def moba_attention(q, k, v, block_size=4, top_k=3):
                     <a href="test_kimi_attention.py">test_kimi_attention.py</a> into an <code>attention/</code>
                     directory. With PyTorch installed, run the command below from its parent directory. The tests
                     compare KDA with an explicit transition matrix, check continued state and gradients, and compare
-                    MoBA with independently constructed dense masks, including causality and partial blocks.</div>
+                    MoBA with independently constructed dense masks, including causality and partial blocks.
+                </div>
                 <pre><code>python -m unittest discover -s attention -p test_kimi_attention.py -v</code></pre>
 
                 <h2 id="dsa">DeepSeek Sparse Attention <span>(DSA)</span></h2>
+                <p>For adoption and later changes outside DeepSeek, see <a href="../llms/glm/#dsa">GLM-5’s DSA
+                    adaptation</a>, <a href="../llms/glm/#indexshare">IndexShare across GLM-5.2 layers</a>, and
+                    <a href="../llms/glm/#indexpool">GLM-5.3-Flash’s pooled index keys</a>. Those changes reuse or
+                    compress the search work while retaining distinct main attention computations.</p>
                 <p>DeepSeek-V3.2 is the first model in this sequence to make the <em>read pattern</em> sparse. MLA
                     already reduces the size of each cached entry. DSA decides that a query should read only a small
                     number of those entries. It retains the MLA cache and adds a separate, inexpensive lightning indexer
@@ -903,9 +922,11 @@ output = attend_selected(q, keys, values, indices)</code></pre>
                     Is All You Need</a> · <a href="https://arxiv.org/abs/1911.02150">Fast Transformer Decoding: One
                     Write-Head is All You Need</a> · <a href="https://arxiv.org/abs/2405.04434">DeepSeek-V2: A Strong,
                     Economical, and Efficient Mixture-of-Experts Language Model</a> · <a id="kda-source"
-                    href="https://arxiv.org/abs/2510.26692">Kimi Linear: Kimi Delta Attention</a> · <a id="moba-source"
-                    href="https://arxiv.org/abs/2502.13189">MoBA: Mixture of Block Attention for Long-Context LLMs</a> · <a id="v32-source"
-                                                                                         href="https://arxiv.org/html/2512.02556">DeepSeek-V3.2:
+                                                                                         href="https://arxiv.org/abs/2510.26692">Kimi
+                    Linear: Kimi Delta Attention</a> · <a id="moba-source"
+                                                          href="https://arxiv.org/abs/2502.13189">MoBA: Mixture of Block
+                    Attention for Long-Context LLMs</a> · <a id="v32-source"
+                                                             href="https://arxiv.org/html/2512.02556">DeepSeek-V3.2:
                     DeepSeek Sparse Attention</a> · <a id="v4-source"
                                                        href="https://arxiv.org/html/2606.19348">DeepSeek-V4: Hybrid
                     Attention with CSA and HCA</a> · <a id="qsa-source"
