@@ -31,7 +31,7 @@
             <p class="article-dek">From reasoning reinforcement learning and native-resolution vision to sparse experts,
                 recurrent memory, and attention across model depth.</p>
             <div class="article-meta">
-                <span>35 min read</span><span>Updated Dec 2026</span><span>Primary sources linked</span></div>
+                <span>45 min read</span><span>Updated Dec 2026</span><span>Primary sources linked</span></div>
         </header>
         <div class="article-layout">
             <aside class="toc" aria-label="Table of contents">
@@ -50,6 +50,7 @@
                 <a href="#attnres">8. Attention Residuals</a>
                 <a href="#k3">9. K3: combine the branches</a>
                 <a class="toc-sub" href="#latentmoe">Stable LatentMoE</a>
+                <a class="toc-sub" href="#muon">Muon, from update to per-head optimisation</a>
                 <a href="#systems">10. MoBA and Mooncake</a>
                 <a href="#compare">11. Technical comparison</a>
                 <a href="#sources">Primary sources</a>
@@ -237,6 +238,8 @@
                     including its positional branch. This is why the schematic formula is useful for understanding the
                     goal but should not be pasted directly into an MLA training implementation. MuonClip combines the
                     optimiser with this stability mechanism. <a href="#s4">[4]</a></p>
+                <p>For the optimiser mechanics behind this change, continue with <a href="#muon">the Muon walkthrough in
+                    the K3 section</a>, which starts from momentum and explains the later per-head refinement.</p>
                 <h3>4.4 Train tool use with an environment, not just a conversation format</h3>
                 <p>K2’s post-training synthesises tools, tasks, and multi-turn trajectories, filters them for quality,
                     and trains against both simulated and real execution environments. Verifiable tasks can use tests or
@@ -412,12 +415,18 @@
                     MLA layer form the repeating pattern, with an additional final MLA layer. This brings the hybrid
                     memory idea into a much larger model, alongside Block AttnRes and a revised MoE implementation. <a
                             href="#s9">[9]</a></p>
-                <div class="reading-links"><strong>Read the authors’ full diagram alongside this section.</strong> <a
-                        href="https://arxiv.org/html/2607.24653v2#S2.F2">K3 Figure 2</a> connects native vision, the
-                    KDA/MLA stack, Attention Residuals, and Stable LatentMoE. Start with the token-mixing path, then
-                    follow the narrower routed-expert path and the depth-read connections. The original is an
-                    interactive document figure with vector text, so it remains linked at full resolution.
-                </div>
+                <figure class="author-figure">
+                    <a href="figures/k3-architecture.png" target="_blank" rel="noopener"><img
+                            src="figures/k3-architecture.png" width="1190" height="975"
+                            alt="Kimi K3 author diagram showing the native vision input, KDA and Gated MLA stack, Attention Residual connections, and shared and routed expert paths"
+                            loading="lazy" decoding="async"></a>
+                    <figcaption>Moonshot AI, K3 report, Figure 2. Begin at MoonViT-V2 at the bottom right, follow the
+                        repeated KDA/MLA stack upward, then inspect the expert path at the top left. The red connections
+                        carry the depth-wise reads of Attention Residuals. Figure reproduced from page 3 of the <a
+                                href="https://arxiv.org/pdf/2607.24653v2">author PDF</a>. Select any figure to open the
+                        larger version.
+                    </figcaption>
+                </figure>
                 <h3>9.1 Three memory operations occur at different levels</h3>
                 <p>For one token, a KDA layer updates a compressed memory of the preceding sequence. A Gated MLA layer
                     can directly retrieve earlier token information from a latent KV cache. Block AttnRes determines
@@ -453,6 +462,17 @@
                     </table>
                 </div>
                 <h3>9.2 Change KDA’s decay range so the fast implementation remains numerically safe</h3>
+                <figure class="author-figure">
+                    <a href="figures/k3-bounded-decay.png" target="_blank" rel="noopener"><img
+                            src="figures/k3-bounded-decay.png" width="1190" height="400"
+                            alt="K3 paper comparison of unbounded and lower-bounded log decay, with grids showing the diagonal tiles becoming eligible for Tensor Core matrix multiplication"
+                            loading="lazy" decoding="async"></a>
+                    <figcaption>Moonshot AI, K3 report, Figure 3. Left: K3’s red curve approaches a floor of −5. Right:
+                        that numerical bound lets the formerly special-case diagonal tiles use the same dense
+                        matrix-multiplication machinery as the blue off-diagonal tiles. <a
+                                href="https://arxiv.org/html/2607.24653v2#S2.F3">Original figure and explanation</a>.
+                    </figcaption>
+                </figure>
                 <p>K3 retains the corrective KDA recurrence from <a href="#linear">Section 7</a>, but changes how its
                     decay is parameterised. The log decay is bounded below at −5. A simplified statement of the mapping
                     is:</p>
@@ -515,6 +535,18 @@
                     processing supply other sources of capacity. The claim is therefore about the combined architecture,
                     rather than a universal guarantee that compressing any MoE layer improves it.</p>
                 <h3>9.6 SiTU-GLU limits the multiplicative activations inside each expert</h3>
+                <figure class="author-figure">
+                    <a href="figures/k3-situ-glu.png" target="_blank" rel="noopener"><img src="figures/k3-situ-glu.png"
+                                                                                          width="1190" height="320"
+                                                                                          alt="Author comparison of GLU, SwiGLU, and SiTU-GLU, showing smooth saturation of the SiTU-GLU response"
+                                                                                          loading="lazy"
+                                                                                          decoding="async"></a>
+                    <figcaption>Moonshot AI, K3 report, Figure 4. The red response follows SwiGLU near the origin and
+                        flattens at large inputs. The plotted scalar example feeds the same x into both branches; real
+                        experts apply different learned projections. <a
+                                href="https://arxiv.org/html/2607.24653v2#S2.F4">Original figure</a>.
+                    </figcaption>
+                </figure>
                 <p>A gated feed-forward network multiplies two learned activation branches. If both develop outliers,
                     the product can be much larger still. K3 uses SiTU-GLU, which smoothly limits both factors. For
                     projected values a and b:</p>
@@ -526,6 +558,17 @@
                     before the expert’s final projection. That last qualification matters: arbitrary output weights can
                     still amplify a bounded internal activation.</p>
                 <h3>9.7 Quantile Balancing estimates how much routing bias an expert needs</h3>
+                <figure class="author-figure">
+                    <a href="figures/k3-quantile-balancing.png" target="_blank" rel="noopener"><img
+                            src="figures/k3-quantile-balancing.png" width="1190" height="380"
+                            alt="Author example of eight tokens routed to four experts, changing uneven loads of 4, 3, 1, 0 into balanced loads of 2, 2, 2, 2 through quantile-based bias adjustments"
+                            loading="lazy" decoding="async"></a>
+                    <figcaption>Moonshot AI, K3 report, Figure 5. Read from left to right: initial assignments overload
+                        E₁ and leave E₄ idle, score-margin quantiles set new biases, and the next routing decision
+                        distributes eight tokens evenly. The example selects one expert per token, while K3 itself
+                        selects sixteen. <a href="https://arxiv.org/html/2607.24653v2#S2.F5">Original figure</a>.
+                    </figcaption>
+                </figure>
                 <p>In a large sparse model, a few popular experts can become overloaded while many others receive too
                     little training. K3 selects experts using raw affinity scores plus a per-expert bias. The actual
                     mixture weights use the raw selected scores, so a correction intended to distribute traffic does not
@@ -557,11 +600,161 @@
                     flashed. A large supported image resolution also does not imply every input should use the maximum
                     budget. Vision encoding, language-context occupancy, and attention-cache cost all have to fit the
                     workload.</p>
-                <h3>9.9 Per-head optimisation and post-training complete the model</h3>
-                <p>K3’s Per-Head Muon applies the matrix update transformation separately to the attention heads’ Q/K/V
-                    momentum blocks. A full fused matrix can contain heads at very different scales. Treating heads
-                    separately changes how the optimiser distributes update directions among them, complementing the
-                    activation controls and routing stabilisation elsewhere in the architecture.</p>
+                <h3 id="muon">9.9 Muon: reshape a training update before applying it</h3>
+                <p>The optimiser decides how a training batch changes model weights. It is used while learning the
+                    model, whereas the attention and expert layers are used every time the trained model runs. Kimi’s
+                    progression is easier to understand as three separate refinements: Moonlight makes Muon’s update
+                    magnitudes suitable for larger matrices, K2 adds attention-logit control, and K3 changes the unit of
+                    orthogonalisation to individual attention heads. <a href="#s2">[2]</a> <a href="#s4">[4]</a> <a
+                            href="#s9">[9]</a></p>
+
+                <h4>Start with the gradient and momentum</h4>
+                <p>For a weight matrix W, the gradient G describes how the current batch’s loss changes if each weight
+                    changes slightly. Basic gradient descent subtracts a small multiple of that gradient. Momentum
+                    smooths this direction across batches, so a single unusual batch does not determine the whole step.
+                    One simple convention is:</p>
+                <div class="equation compact-equation">G<sub>t</sub> = ∂L<sub>t</sub>/∂W<br>M<sub>t</sub> =
+                    μM<sub>t−1</sub> + (1−μ)G<sub>t</sub><br><small>Illustrative momentum convention. μ determines how
+                        much previous direction survives.</small></div>
+                <p>Muon takes this matrix-valued update direction and transforms it before subtracting it from W. The
+                    matrix structure matters: rows and columns describe coordinated changes between groups of features.
+                    Transforming the whole matrix can change those relationships in a way that independently scaling
+                    each entry, as an elementwise adaptive optimiser does, cannot express.</p>
+                <figure class="concept-figure">
+                    <ol class="muon-pipeline" aria-label="Conceptual stages of a Muon update">
+                        <li><b>Gradient G</b><span>what the current batch asks to change</span></li>
+                        <li><b>Momentum M</b><span>combine direction across batches</span></li>
+                        <li><b>Ortho(M)</b><span>rebalance matrix directions</span></li>
+                        <li><b>Scaled update</b><span>choose step size and apply decay</span></li>
+                    </ol>
+                    <figcaption>Explanatory site schematic, based on the <a
+                            href="https://kellerjordan.github.io/posts/muon/">original Muon definition</a> and <a
+                            href="https://arxiv.org/abs/2502.16982">Moonshot’s scaling recipe</a>. The transformed
+                        object is the update matrix. The learned weight matrix itself is not constrained to become
+                        orthogonal.
+                    </figcaption>
+                </figure>
+
+                <h4>What “orthogonalise the update” means</h4>
+                <p>Imagine decomposing M into pairs of input and output directions. Some direction pairs may carry much
+                    larger update magnitudes than others. A singular value decomposition, or SVD, makes this explicit: U
+                    and V describe those directions, while the diagonal entries of Σ give their strengths. The
+                    idealised, full-rank orthogonalisation used to explain Muon is:</p>
+                <div class="equation compact-equation">M = UΣV<sup>T</sup><br>Ortho(M) = UV<sup>T</sup></div>
+                <p>Removing Σ preserves the direction pairs but flattens their relative strengths. For an illustrative
+                    update with singular values 10, 2, and 0.1, the idealised transform replaces their magnitudes by 1,
+                    1, and 1. A smaller represented direction can then receive a meaningful step instead of being
+                    dominated by the largest one. This does not create information absent from the gradient, and a
+                    numerically rank-deficient matrix needs additional care.</p>
+                <p>For a rectangular matrix the result is called <em>semi-orthogonal</em>: one side has orthonormal rows
+                    or columns. There is no need for the weight matrix to be square. The learning rate and an additional
+                    scale still determine how large the applied step is. Orthogonalisation describes its directional
+                    structure, rather than setting the final learning rate. <a href="#s12">[12]</a></p>
+
+                <h4>Newton–Schulz makes the transformation practical</h4>
+                <p>Running an exact SVD on every large matrix at every step would be expensive. Muon instead normalises
+                    the update and applies a small number of matrix-polynomial iterations. A useful form, after
+                    orienting a rectangular block appropriately, is:</p>
+                <div class="equation compact-equation">X<sub>0</sub> = M/(‖M‖<sub>F</sub> + ε)<br>A<sub>k</sub> = X<sub>k</sub>X<sub>k</sub><sup>T</sup><br>X<sub>k+1</sub>
+                    = aX<sub>k</sub> + (bA<sub>k</sub> +
+                    cA<sub>k</sub><sup>2</sup>)X<sub>k</sub><br><small>‖M‖<sub>F</sub> measures the combined size of the
+                        matrix entries. a, b, and c set the polynomial.</small></div>
+                <p>Because these operations are matrix multiplications, accelerators can execute them efficiently. In
+                    the SVD view, one iteration transforms a singular value s by φ(s) = as + bs³ + cs⁵. Suitable
+                    coefficients rapidly expand small nonzero values and bring the values into a narrower band. A
+                    finite, tuned implementation only approximates the ideal UV<sup>T</sup> operation.</p>
+                <figure class="author-figure">
+                    <a href="https://kellerjordan.github.io/images/muon/poly_phirho.png" target="_blank" rel="noopener"><img
+                            src="https://kellerjordan.github.io/images/muon/poly_phirho.png"
+                            alt="Keller Jordan's illustration of the tuned Newton–Schulz polynomial and its repeated effect on singular values"
+                            loading="lazy" decoding="async"></a>
+                    <figcaption>Keller Jordan, <a href="https://kellerjordan.github.io/posts/muon/">“Muon: An optimizer
+                        for hidden layers in neural networks”</a>, tuned Newton–Schulz illustration. Read the horizontal
+                        coordinate as a singular value of the normalised update. The curves illustrate how the
+                        polynomial changes that value. This explains the base optimiser, rather than reporting a K3
+                        experiment or specifying K3’s iteration count.
+                    </figcaption>
+                </figure>
+
+                <h4>Moonlight: equalise update magnitude across matrix shapes</h4>
+                <p>The orthogonalised direction still needs scaling. For a full-rank A×B semi-orthogonal matrix O, the
+                    root-mean-square entry magnitude is 1/√max(A,B). Consequently, applying the same learning rate to O
+                    for every parameter would give different per-entry update scales to differently shaped matrices.
+                    Moonshot’s Moonlight recipe multiplies by 0.2√max(A,B), making the target update RMS roughly 0.2
+                    before the learning rate is applied.</p>
+                <div class="equation compact-equation">RMS(O) = 1/√max(A,B)<br>c<sub>shape</sub> =
+                    0.2√max(A,B)<br>W<sub>t+1</sub> = (1−ηλ)W<sub>t</sub> − ηc<sub>shape</sub>O<sub>t</sub></div>
+                <p>η is the learning rate and λ is decoupled weight decay. The first term gently shrinks the current
+                    weights, while the second applies the transformed update. Shape scaling controls update size; decay
+                    helps control accumulated weight scale over training. These solve different problems. The 0.2
+                    constant belongs to the published Moonlight recipe and should not be assumed to be an independently
+                    specified K3 per-head setting. Suitable matrix parameters use Muon while parameter groups such as
+                    embeddings and normalisation parameters can use AdamW. <a href="#s2">[2]</a></p>
+
+                <h4>K2: QK-clip controls a particular failure mode in attention</h4>
+                <p>Even a well-scaled matrix update can let some query/key projections grow into problematic attention
+                    scores. Large logits make softmax sharply concentrate on a few positions, which can destabilise the
+                    learning dynamics. <a href="#muonclip">K2’s QK-clip</a> monitors each head and rescales the relevant
+                    weights after the optimiser step when the observed maximum logit crosses a threshold.</p>
+                <p>Muon changes how the optimiser proposes matrix updates. QK-clip controls the resulting behaviour of
+                    attention projections. Gradient clipping, which limits gradients before an update, is a third
+                    operation. Keeping their positions in the training step clear explains why one does not
+                    automatically make the others redundant. K3’s training recipe explicitly retains K2’s
+                    weight-clipping mechanism alongside Per-Head Muon. <a href="#s4">[4]</a> <a href="#s9">[9]</a></p>
+
+                <h4>K3: orthogonalise each attention head independently</h4>
+                <p>Attention projections contain blocks associated with different heads. Applying one matrix
+                    transformation to the combined projection couples those blocks through the same normalisation and
+                    matrix products. A head with a large momentum scale can affect how the other heads’ updates are
+                    transformed. K3 partitions the Q, K, and V momentum matrices along the head dimension and runs
+                    Newton–Schulz on each head block separately.</p>
+                <div class="equation compact-equation">O<sub>joint</sub> = Ortho(Concat<sub>h</sub>
+                    M<sub>h</sub>)<br>O<sub>per-head</sub> = Concat<sub>h</sub> Ortho(M<sub>h</sub>)<br><small>These are
+                        generally different updates. Partitioning changes the computation, not just the tensor
+                        layout.</small></div>
+                <figure class="concept-figure">
+                    <div class="head-comparison">
+                        <div class="head-route"><b>One joint transform</b>
+                            <div class="momentum-stack"><span>M₁</span><span>M₂</span><span>… M<sub>H</sub></span></div>
+                            <p class="transform-label">one normalisation and<br>Newton–Schulz transform</p><span
+                                    class="update-result">coupled head updates</span></div>
+                        <div class="head-route"><b>Per-head transforms</b>
+                            <div class="independent-heads"><span>M₁ → Ortho(M₁)</span><span>M₂ → Ortho(M₂)</span><span>… M<sub>H</sub> → Ortho(M<sub>H</sub>)</span>
+                            </div>
+                            <p class="transform-label">reassemble the transformed blocks<br>with the appropriate update
+                                scaling</p><span class="update-result">independently transformed heads</span></div>
+                    </div>
+                    <figcaption>Explanatory site schematic of <a href="https://arxiv.org/html/2607.24653v2#S2.SS5">K3’s
+                        Per-Head Muon</a>. M denotes momentum, not model weights or cached tokens. The boxes illustrate
+                        the partition without claiming a particular fused or factorised projection layout.
+                    </figcaption>
+                </figure>
+                <p>In a simple unfactorised PyTorch projection with weight shape [H·d<sub>head</sub>, d<sub>in</sub>],
+                    this means operating on H separate [d<sub>head</sub>, d<sub>in</sub>] blocks. The equivalent split
+                    is along columns if a transposed weight convention is used. MLA has factorised projections, so a
+                    real implementation must respect its parameter layout rather than mechanically reshape every
+                    attention matrix as if it were ordinary MHA.</p>
+                <p>The paper reports more balanced head learning and improved training stability, with slightly lower
+                    optimiser overhead because the head blocks are tall or narrow. Changing the block shape also changes
+                    the scaling question illustrated by Moonlight: the update magnitude must be considered with the
+                    chosen transformation unit. The K3 report specifies the partitioning idea but does not give a
+                    special numerical per-head scaling formula or a Newton–Schulz iteration count. <a href="#s9">[9]</a>
+                </p>
+
+                <h4>At K3 scale, moving the matrices is part of the cost</h4>
+                <p>The optimiser state is distributed across devices, but a Newton–Schulz transformation needs a
+                    coherent matrix block. A naïve implementation gathers the whole parameter buffer onto every device,
+                    consuming bandwidth and memory. K3 instead retrieves the shards needed for the updates assigned to
+                    each device through peer-to-peer transfers, and overlaps those transfers with computation in
+                    chunks.</p>
+                <p>This changes where data moves, while preserving the intended matrix transformation. It illustrates
+                    why an optimiser’s matrix arithmetic alone is not enough to judge training speed. Communication,
+                    temporary buffers, update scaling, and instability all contribute to the full training run. K3’s
+                    overall scaling-efficiency result combines these changes with the new model architecture and data
+                    recipe, so it should not be presented as a measurement of Per-Head Muon alone. <a href="#s9">[9]</a>
+                </p>
+
+                <h3>9.10 Post-training consolidates specialised policies</h3>
                 <p>Post-training includes domain specialists crossed with different reasoning-effort levels, followed by
                     on-policy distillation into a combined model. In on-policy distillation, the student generates
                     trajectories and learns from teacher feedback on those trajectories. This teaches one served model
@@ -679,8 +872,9 @@
                 <hr>
                 <section class="sources" id="sources"><h2>Primary sources</h2>
                     <p>Dates below identify the first paper submission. Model-card specifications are used for
-                        release-specific deployment details. Author diagrams are embedded from the original sources
-                        without alteration and link to their full-size originals.</p>
+                        release-specific deployment details. Author diagrams link to their originals. The locally stored
+                        K3 figures are rendered excerpts of the original PDF figures, with their content preserved.
+                        Additional site schematics are labelled as explanations rather than experimental results.</p>
                     <ol>
                         <li id="s1"><a href="https://arxiv.org/abs/2501.12599">Kimi k1.5: Scaling Reinforcement Learning
                             with LLMs</a>, Kimi Team, January 2025. Reasoning RL and long-to-short transfer.
@@ -721,6 +915,10 @@
                         <li id="s11"><a href="https://arxiv.org/abs/2407.00079">Mooncake: A KVCache-centric
                             Disaggregated Architecture for LLM Serving</a>, June 2024. <a
                                 href="https://github.com/kvcache-ai/Mooncake">Serving project</a>.
+                        </li>
+                        <li id="s12"><a href="https://kellerjordan.github.io/posts/muon/">Muon: An optimizer for hidden
+                            layers in neural networks</a>, Keller Jordan, December 2024. Original author explanation of
+                            Muon and the Newton–Schulz polynomial illustration.
                         </li>
                     </ol>
                 </section>
